@@ -1,6 +1,7 @@
 #include "theft4_primitive_expansion.h"
 #include <cassert>
 #include <cstring>
+#include <random>
 using namespace theft4::render;
 int main() {
   std::string error;std::vector<uint32_t> result;Primitive topology=Primitive::Point;
@@ -72,5 +73,34 @@ int main() {
   assert(!ExpandGuestRectangleStreams(invalid_streams,selection,-1,gathered,error));assert(gathered==saved_streams);
   invalid_streams[1].position_offset=UINT32_MAX;invalid_streams[1].stride=0;
   assert(!ExpandGuestRectangleStreams(invalid_streams,selection,-1,gathered,error));assert(gathered==saved_streams);
+
+  // Differential check: direct buffered expansion must match the existing
+  // immediate three-corner path, including repeated indices and signed bases.
+  std::mt19937 rng(1717);
+  for (unsigned trial=0;trial<5000;++trial) {
+    std::vector<Vertex> source(16);
+    for (auto& v:source) {
+      v={float(int(rng()%201)-100),float(int(rng()%201)-100),
+         float(int(rng()%201)-100)/8,float(int(rng()%201)-100)/8,uint32_t(rng())};
+    }
+    const int32_t base=int32_t(trial%3)-1;
+    const uint32_t position=trial%2?0:UINT32_MAX;
+    std::vector<uint32_t> indices(3*(1+trial%11));
+    std::vector<Vertex> selected(indices.size());
+    for (size_t i=0;i<indices.size();++i) {
+      const uint32_t index=1+rng()%14;
+      indices[i]=uint32_t(int32_t(index)-base);
+      selected[i]=source[index];
+    }
+    const RectangleVertexStream stream{
+      {reinterpret_cast<const uint8_t*>(source.data()),source.size()*sizeof(Vertex)},
+      sizeof(Vertex),fields,position};
+    std::vector<uint8_t> expected;
+    assert(ExpandGuestRectangles(
+      {reinterpret_cast<const uint8_t*>(selected.data()),selected.size()*sizeof(Vertex)},
+      sizeof(Vertex),fields,position,expected,error));
+    assert(ExpandGuestRectangleStreams({&stream,1},indices,base,gathered,error));
+    assert(gathered.size()==1&&gathered[0]==expected);
+  }
 
 }

@@ -119,9 +119,12 @@ bool ExpandGuestRectangleStreams(std::span<const RectangleVertexStream> streams,
         return reject("Buffered rectangle vertex outside captured stream");
     }
   }
-  std::vector<std::vector<uint8_t>> gathered(streams.size());
+  // Validation above covers every input and the complete output budget.
+  // Write straight into the final owners; no temporary three-corner streams.
+  const size_t rectangles = indices.size() / 3;
+  std::vector<std::vector<uint8_t>> next(streams.size());
   for (size_t i = 0; i < streams.size(); ++i)
-    gathered[i].resize(indices.size() * streams[i].stride);
+    next[i].resize(rectangles * 4 * streams[i].stride);
   for (size_t rectangle = 0; rectangle < indices.size() / 3; ++rectangle) {
     uint32_t corner = 0;
     if (position_stream < streams.size()) {
@@ -142,17 +145,33 @@ bool ExpandGuestRectangleStreams(std::span<const RectangleVertexStream> streams,
     }
     for (size_t i = 0; i < streams.size(); ++i) {
       const auto& stream = streams[i];
-      for (size_t c = 0; c < 3; ++c) {
+      const size_t stride = stream.stride;
+      const auto vertex_at = [&](size_t c) {
         const auto vertex = uint64_t(int64_t(indices[rectangle * 3 + (corner + c) % 3]) + base_vertex);
-        std::memcpy(gathered[i].data() + (rectangle * 3 + c) * stream.stride,
-                    stream.vertices.data() + vertex * stream.stride, stream.stride);
-      }
+        return stream.vertices.data() + vertex * stride;
+      };
+      const auto* a = vertex_at(0);
+      const auto* b = vertex_at(1);
+      const auto* c = vertex_at(2);
+      auto* out = next[i].data() + rectangle * 4 * stride;
+      std::memcpy(out, a, stride);
+      std::memcpy(out + stride, b, stride);
+      std::memcpy(out + 2 * stride, c, stride);
+      std::memcpy(out + 3 * stride, c, stride);
+      // Same interpolation order and packed-field inheritance as the
+      // immediate rectangle path. Read only the original three vertices.
+      for (const auto& field : stream.fields)
+        for (uint32_t component = 0; component < field.components; ++component) {
+          const size_t offset = field.offset + component * 4;
+          float va, vb, vc;
+          std::memcpy(&va, a + offset, 4);
+          std::memcpy(&vb, b + offset, 4);
+          std::memcpy(&vc, c + offset, 4);
+          const float value = vb - va + vc;
+          std::memcpy(out + 3 * stride + offset, &value, 4);
+        }
     }
   }
-  std::vector<std::vector<uint8_t>> next(streams.size());
-  for (size_t i = 0; i < streams.size(); ++i)
-    if (!ExpandGuestRectangles(gathered[i], streams[i].stride, streams[i].fields,
-                              UINT32_MAX, next[i], error)) return false;
   output = std::move(next); error.clear(); return true;
 }
 
