@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -25,6 +26,8 @@ void Convert(uint8_t* out, const uint8_t* in, size_t bytes, bool index32, size_t
 
 int main() {
   using namespace native_parallel_index_copy;
+  std::thread::id helper_id;
+  const auto caller_id = std::this_thread::get_id();
   for (bool index32 : {false, true}) {
     for (size_t extra = 0; extra < 68; ++extra) {
       const size_t size = kMinimumBytes + extra;
@@ -38,6 +41,12 @@ int main() {
             assert(s == input.data() + 1 + start);
             assert(d == actual.data() + 1 + start);
             assert(start % (wide ? 4 : 2) == 0);
+            if (start) {
+              const auto id = std::this_thread::get_id();
+              assert(id != caller_id);
+              if (helper_id == std::thread::id{}) helper_id = id;
+              else assert(helper_id == id);
+            }
             ++calls;
             Convert(d, s, n, wide, start);
           });
@@ -60,4 +69,34 @@ int main() {
   assert(completed == 1);
   Convert(actual.data(), input.data(), input.size(), false, 0);
   assert(actual == input);
+
+  // A caller-side failure must still join the helper before returning.
+  std::atomic<bool> helper_finished{false};
+  assert(!TryCopy(actual.data(), input.data(), input.size(), false,
+      [&](uint8_t* d, const uint8_t* s, size_t n, bool wide, size_t start) {
+        if (!start) throw std::runtime_error("caller failure");
+        Convert(d, s, n, wide, start);
+        helper_finished = true;
+      }));
+  assert(helper_finished);
+  assert(TryCopy(actual.data(), input.data(), input.size(), false,
+      [&](uint8_t* d, const uint8_t* s, size_t n, bool wide, size_t start) {
+        if (start) assert(std::this_thread::get_id() == helper_id);
+        Convert(d, s, n, wide, start);
+      }));
+  assert(actual == input);
+
+  // Independent renderer lifetimes: each caller owns its helper and joins it
+  // on thread exit. Neither caller can observe another caller's stack job.
+  auto independent = [] {
+    std::vector<uint8_t> source(kMinimumBytes + 3, 0x27), expected(source.size()), result(source.size());
+    Convert(expected.data(), source.data(), source.size(), true, 0);
+    for (int i = 0; i < 16; ++i) {
+      assert(TryCopy(result.data(), source.data(), source.size(), true, Convert));
+      assert(result == expected);
+    }
+  };
+  std::thread first(independent), second(independent);
+  first.join();
+  second.join();
 }
