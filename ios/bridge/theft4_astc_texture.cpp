@@ -231,7 +231,8 @@ bool DecodeMip(const Input& input, const Mip& mip, std::vector<uint8_t>& rgba) {
   return true;
 }
 
-bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& output) {
+bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& output,
+               size_t max_payload = kMaxTextureBytes) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec)) return false;
   std::ifstream file(path, std::ios::binary);
@@ -241,7 +242,7 @@ bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& 
       header.schema != 1 || header.source_format != uint32_t(input.format) ||
       header.source_hash != input.content_hash || header.width != input.width ||
       header.height != input.height || header.mip_count != input.mips.size() ||
-      header.payload_size > kMaxTextureBytes) return false;
+      header.payload_size > max_payload) return false;
   const uint64_t expected_size = sizeof(header) +
       uint64_t(header.mip_count) * sizeof(CacheMip) + header.payload_size;
   if (std::filesystem::file_size(path, ec) != expected_size || ec) return false;
@@ -321,7 +322,7 @@ void EraseRuntimeEntry(std::list<RuntimeCacheEntry>::iterator it) {
   runtime_cache.erase(it);
 }
 bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
-                      Prepared& output) {
+                      Prepared* output) {
   std::lock_guard lock(runtime_cache_mutex);
   for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
     if (it->path != path) continue;
@@ -331,9 +332,13 @@ bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
       EraseRuntimeEntry(it);
       return false;
     }
-    output = it->prepared;
-    output.runtime_cache_hit = true;
-    runtime_cache.splice(runtime_cache.begin(), runtime_cache, it);
+    if (output) {
+      *output = it->prepared;
+      output->runtime_cache_hit = true;
+      runtime_cache.splice(runtime_cache.begin(), runtime_cache, it);
+    }
+    // A speculative prefetch must not copy bytes or promote already warm
+    // entries. Only actual demand changes their LRU order.
     return true;
   }
   return false;
@@ -515,7 +520,7 @@ static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& 
       runtime_payload_size += size_t(bytes);
     }
   }
-  if (runtime && ReadRuntimeCache(path, input, output)) return true;
+  if (runtime && ReadRuntimeCache(path, input, &output)) return true;
   RuntimeCacheStamp before, after;
   const bool stamped = runtime && ReadRuntimeStamp(path, before);
   if (ReadCache(path, input, output)) {
@@ -573,6 +578,29 @@ static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& 
   if (!success) return false;
   candidate.cache_persisted = WriteCache(path, input, candidate);
   output = std::move(candidate);
+  return true;
+}
+
+bool PrefetchRuntimeCache(const Input& input, const std::filesystem::path& root) {
+  if (root.empty() || !ValidInput(input, nullptr)) return false;
+  size_t total = 0;
+  for (const Mip& mip : input.mips) {
+    if (mip.depth != 1) return false;
+    const uint64_t bytes = uint64_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) * 16;
+    if (bytes > kRuntimeCacheMaxPayload - total) return false;
+    total += size_t(bytes);
+  }
+  const auto path = root / "astc-v1" / (CacheKey(input) + ".bin");
+  // Coordinate with disk writes and deletion. Speculation never waits for
+  // another writer; normal demand can still use the original synchronous path.
+  std::unique_lock lock(cache_mutex, std::try_to_lock);
+  if (!lock || ReadRuntimeCache(path, input, nullptr)) return false;
+  RuntimeCacheStamp before, after;
+  Prepared prepared;
+  if (!ReadRuntimeStamp(path, before) ||
+      !ReadCache(path, input, prepared, kRuntimeCacheMaxPayload) ||
+      !ReadRuntimeStamp(path, after) || !(before == after)) return false;
+  StoreRuntimeCache(path, input, prepared, after);
   return true;
 }
 

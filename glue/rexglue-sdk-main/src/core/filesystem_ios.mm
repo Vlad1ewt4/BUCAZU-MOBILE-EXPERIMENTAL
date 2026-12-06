@@ -35,6 +35,8 @@
 #include <rex/logging.h>
 #include <rex/string.h>
 
+#include "ios_archive_read_ahead.h"
+
 namespace rex {
 
 std::string path_to_utf8(const std::filesystem::path& path) {
@@ -171,8 +173,8 @@ bool CreateEmptyFile(const std::filesystem::path& path) {
 
 class IosFileHandle : public FileHandle {
  public:
-  IosFileHandle(std::filesystem::path path, int handle)
-      : FileHandle(std::move(path)), handle_(handle) {}
+  IosFileHandle(std::filesystem::path path, int handle, uint64_t archive_size)
+      : FileHandle(std::move(path)), handle_(handle), archive_size_(archive_size) {}
   ~IosFileHandle() override {
     if (handle_ >= 0) close(handle_);
     handle_ = -1;
@@ -184,6 +186,21 @@ class IosFileHandle : public FileHandle {
     if (read_errno && rex::diagnostics::runtime_probe::enabled.load(std::memory_order_relaxed))
       rex::diagnostics::runtime_probe::native_error.store(read_errno, std::memory_order_relaxed);
     *out_bytes_read = out < 0 ? 0 : static_cast<size_t>(out);
+#if defined(F_RDADVISE)
+    if (archive_size_ && out > 0) {
+      const auto hint = read_ahead_.Observe(archive_size_, file_offset,
+                                            static_cast<uint64_t>(out));
+      if (hint.count) {
+        struct radvisory advice {};
+        advice.ra_offset = static_cast<off_t>(hint.offset);
+        advice.ra_count = static_cast<int>(hint.count);
+        const int saved_errno = errno;
+        // Kernel page cache only; failures must not affect the guest read.
+        (void)fcntl(handle_, F_RDADVISE, &advice);
+        errno = saved_errno;
+      }
+    }
+#endif
     return out >= 0;
   }
   bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
@@ -199,7 +216,34 @@ class IosFileHandle : public FileHandle {
 
  private:
   int handle_ = -1;
+  const uint64_t archive_size_;
+  detail::IosArchiveReadAhead read_ahead_;
 };
+
+static uint64_t GetReadAheadArchiveSize(const std::filesystem::path& path,
+                                        int handle, bool writable) {
+#if defined(F_RDADVISE)
+  if (!writable) {
+    auto ext = path.extension().string();
+    for (char& c : ext) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (ext == ".img" || ext == ".rpf") {
+      struct stat st {};
+      if (fstat(handle, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+          static_cast<uint64_t>(st.st_size) >=
+              detail::IosArchiveReadAhead::kMinimumArchiveSize) {
+        return static_cast<uint64_t>(st.st_size);
+      }
+    }
+  }
+#else
+  (void)path;
+  (void)handle;
+  (void)writable;
+#endif
+  return 0;
+}
 
 std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path& path,
                                                      uint32_t desired_access,
@@ -217,7 +261,8 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
   if (handle == -1) {
     return nullptr;
   }
-  return std::make_unique<IosFileHandle>(path, handle);
+  return std::make_unique<IosFileHandle>(
+      path, handle, GetReadAheadArchiveSize(path, handle, write));
 }
 
 bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {

@@ -50,6 +50,7 @@ class NativeIncrementalOwnerCache {
     Unlink(entry->second);Append(entry->second);
   }
   const Entry* Oldest() const{return oldest_;}
+  size_t OldestBytes() const{return oldest_?ByteSize{}(*oldest_):0;}
   bool EvictOldest(){return oldest_&&erase(*oldest_->key);}
   void Store(const Key& key,Entry entry) {
     auto found=entries_.find(key);

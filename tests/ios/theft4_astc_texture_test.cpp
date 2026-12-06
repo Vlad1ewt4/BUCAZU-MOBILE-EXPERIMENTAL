@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -79,6 +80,47 @@ int main() {
   Check(PrepareAstc4x4(input, root, cached, &error), "ASTC cache read failed");
   Check(cached.cache_hit && cached.cache_persisted && cached.payload == encoded.payload,
         "ASTC cache returned different data");
+
+  // Prefetch is read-only, works on a different worker, and produces exactly
+  // the same prepared bytes as the original synchronous demand path.
+  {
+    const auto prefetch_root = root / "prefetch-fixture";
+    Check(!PrefetchRuntimeCache(input, prefetch_root) && !fs::exists(prefetch_root),
+          "Prefetch generated missing cache data");
+    Prepared disk;
+    Check(PrepareAstc4x4(input, prefetch_root, disk, &error) && disk.cache_persisted,
+          "Could not create prefetch fixture");
+    auto worker = std::async(std::launch::async, [&] {
+      return PrefetchRuntimeCache(input, prefetch_root);
+    });
+    Check(worker.get(), "Background read did not warm a valid cache entry");
+    Check(!PrefetchRuntimeCache(input, prefetch_root),
+          "Prefetch unnecessarily reloaded an already warm entry");
+    BackendPolicy policy{false, true, true, true, prefetch_root};
+    BackendPayload route;
+    Check(PrepareForBackend(input, policy, route, &error) &&
+              route.converted.runtime_cache_hit && route.converted.payload == disk.payload,
+          "Background cache returned different texture bytes");
+    const auto file_path = prefetch_root / "astc-v1" / (TextureCacheKey(input) + ".bin");
+    const auto stamp = fs::last_write_time(file_path);
+    {
+      std::fstream file(file_path, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekg(-1, std::ios::end);
+      const char last = char(file.get());
+      file.seekp(-1, std::ios::end);
+      file.put(char(last ^ 0xFF));
+    }
+    fs::last_write_time(file_path, stamp - std::chrono::seconds(5));
+    Check(!PrefetchRuntimeCache(input, prefetch_root),
+          "Prefetch admitted corrupted cache bytes");
+    Check(PrepareForBackend(input, policy, route, &error) &&
+              route.outcome == PreparationOutcome::AstcEncoded &&
+              !route.converted.runtime_cache_hit && route.converted.payload == disk.payload,
+          "Prefetch changed the demand fallback for a corrupt file");
+    Check(DeletePreparedCache(prefetch_root, &error) &&
+              !PrefetchRuntimeCache(input, prefetch_root),
+          "Prefetch resurrected deleted texture data");
+  }
 
   // BC2 stores four-bit alpha values separately from its four-color block.
   const std::array<uint8_t, 16> bc2{

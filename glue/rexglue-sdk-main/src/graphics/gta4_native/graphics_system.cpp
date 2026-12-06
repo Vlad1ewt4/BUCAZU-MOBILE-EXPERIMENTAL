@@ -6,6 +6,10 @@
 #include "native_metal_constant_projection.h"
 #include "native_metal_shared_constants.h"
 #include "native_incremental_owner_cache.h"
+#include "native_metal_cache_pressure.h"
+#include "native_metal_image_memo.h"
+#include "native_parallel_index_copy.h"
+#include "native_metal_thermal_gate.h"
 #include "native_batch_payload_cache.h"
 #include "native_transactional_map.h"
 #include "native_shared_frame_arena.h"
@@ -39,9 +43,14 @@
 #include <cmath>
 #include <cfenv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#if defined(THEFT4_DIRECT_METAL_BACKEND) && defined(THEFT4_BC_TEXTURE_COMPATIBILITY)
+#include <future>
+#include <chrono>
+#endif
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -1031,6 +1040,26 @@ bool NativeMemoryRecoveryEnabled() {
   return false;
 #endif
 }
+
+#ifdef THEFT4_DIRECT_METAL_BACKEND
+// Thermal feedback affects optional experiments only, never title rendering.
+bool NativeOptionalMetalWorkAllowed() {
+#if defined(THEFT4_LAB_BUILD) && defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE
+  static thread_local native_metal_thermal_gate::Gate gate;
+  const bool previous = gate.allowed();
+  const bool allowed = gate.Allows(std::chrono::steady_clock::now(), [] {
+    return theft4_platform_thermal_state();
+  });
+  if (allowed != previous) {
+    REXLOG_INFO("gta4-metal-optional-work: allowed={} thermal-state={}",
+                allowed, gate.last_state());
+  }
+  return allowed;
+#else
+  return true;
+#endif
+}
+#endif
 
 bool NativeParallelTextureConversionEnabled() {
 #if defined(__APPLE__) && defined(THEFT4_LAB_BUILD) && TARGET_OS_IPHONE
@@ -3264,7 +3293,7 @@ VertexPayloadConversionCounts ConvertGuestVertexPayload(uint8_t* destination, co
 }
 
 void CopyGuestIndicesToHost(uint8_t* destination, const uint8_t* source, size_t size,
-                            bool index32) {
+                            bool index32, size_t base_offset = 0) {
   const size_t element_size = index32 ? sizeof(uint32_t) : sizeof(uint16_t);
   size_t offset = 0;
   while (size - offset >= element_size) {
@@ -3280,7 +3309,7 @@ void CopyGuestIndicesToHost(uint8_t* destination, const uint8_t* source, size_t 
           REXLOG_WARN(
               "gta4-native-index: masked 32-bit index #{} offset={} raw={:08X} "
               "xenos={:08X}",
-              count, offset, value, masked_value);
+              count, base_offset + offset, value, masked_value);
         }
       }
       value = masked_value;
@@ -22776,6 +22805,32 @@ const std::vector<uint8_t>& Gta4NativeGraphicsSystem::PrepareConvertedIndexPaylo
   auto& host=index32?resource->host_index32_payload:resource->host_index16_payload;
   host.resize(resource->payload.size());
   profile::CpuCall(profile::CpuOp::kIndexConvert,[&] {
+#ifdef THEFT4_DIRECT_METAL_BACKEND
+    // Experimental: conversion on a cache miss only. Keep tracing serial and
+    // cap helper launches to one large buffer per renderer thread per frame.
+    static const bool parallel_enabled = [] {
+      const char* value = std::getenv("THEFT4_PARALLEL_INDEX_COPY");
+      return !value || std::strcmp(value, "0") != 0;
+    }();
+    static thread_local uint64_t last_parallel_frame = UINT64_MAX;
+    if (frame_backend_ && parallel_enabled &&
+        host.size() >= native_parallel_index_copy::kMinimumBytes &&
+        last_parallel_frame != active_texture_frame_ &&
+        !rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace) &&
+        NativeOptionalMetalWorkAllowed()) {
+      last_parallel_frame = active_texture_frame_;
+      if (native_parallel_index_copy::TryCopy(host.data(), resource->payload.data(),
+                                              host.size(), index32,
+                                              CopyGuestIndicesToHost)) {
+        static std::atomic<uint64_t> parallel_copies{0};
+        const auto count = parallel_copies.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1 || count % 120 == 0)
+          REXLOG_INFO("gta4-metal-index-parallel: copies={} bytes={} index32={}",
+                      count, host.size(), index32);
+        return;
+      }
+    }
+#endif
     CopyGuestIndicesToHost(host.data(),resource->payload.data(),host.size(),index32);
   });
   RecordNativeMemoryLifecycle(memory::ResourceKind::kIndexConversion,memory::LifecycleAction::kCreate,

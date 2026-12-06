@@ -70,6 +70,10 @@ bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
 const char* OutcomeName(PreparationOutcome outcome);
 
 std::string TextureCacheKey(const Input& input);
+// Opportunistic read-only cache warmup, safe for a background worker with an
+// immutable input. Never encodes, writes or creates a cache file. Returns true
+// only for a newly validated disk entry; the normal demand path stays authoritative.
+bool PrefetchRuntimeCache(const Input& input, const std::filesystem::path& root);
 // Read cache storage accounting before gameplay. No payloads are decoded or
 // converted; this avoids enumerating a prepared installation on its first miss.
 bool PrimeRuntimeCache(const std::filesystem::path& root, std::string* error);

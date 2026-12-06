@@ -117,20 +117,30 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         // the immutable guest resource, as before.
         if(payload.empty()||payload.size()>64*1024*1024)
           return reject("Metal static image packet allocation failed");
-        auto bytes=std::make_shared<r::Bytes>();
-        bytes->generation=++next_native_metal_allocation_;
-        bytes->conversion={uint64_t(format),m.width,m.height,m.mip_levels};
+        const std::array<uint64_t,4> conversion{uint64_t(format),m.width,m.height,m.mip_levels};
+        // The memo only remembers weak references, never guest metadata.
+        // Keep the per-generation metadata separate for sampler policy.
+        auto& memo=native_metal_frame_->image_memo;
+        if(!memo)memo=std::make_unique<NativeMetalImageMemo<r::Image>>();
+        auto shared_image=memo->Find(resource->content_hash,*image,payload,conversion);
+        if(!shared_image) {
+          auto bytes=std::make_shared<r::Bytes>();
+          bytes->generation=++next_native_metal_allocation_;
+          bytes->conversion=conversion;
 #ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
-        if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc)
-          bytes->value=std::move(prepared.converted.payload);
-        else
+          if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc)
+            bytes->value=std::move(prepared.converted.payload);
+          else
 #endif
-          bytes->value.assign(payload.begin(),payload.end());
-        // The span is no longer used after ownership transfer.
-        image->source=std::move(bytes);
+            bytes->value.assign(payload.begin(),payload.end());
+          // The span is no longer used after ownership transfer.
+          image->source=std::move(bytes);
+          shared_image=std::move(image);
+          memo->Remember(resource->content_hash,shared_image);
+        }
         metadata=std::shared_ptr<NativeTextureImage>(std::move(description.image));metadata->source.reset();
-        native_metal_frame_->images.Store(resource->generation,{NativeResourceView<NativeTextureResource>(resource).Share(),image,metadata,next_native_metal_sequence_});
-        packet.fetch.image=std::move(image);
+        native_metal_frame_->images.Store(resource->generation,{NativeResourceView<NativeTextureResource>(resource).Share(),shared_image,metadata,next_native_metal_sequence_});
+        packet.fetch.image=std::move(shared_image);
       }
       }
     }

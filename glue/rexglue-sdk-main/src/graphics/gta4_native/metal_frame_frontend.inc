@@ -64,6 +64,14 @@ struct Gta4NativeGraphicsSystem::NativeMetalFrameState {
     return bytes;
   }
   NativeIncrementalOwnerCache<uint64_t,ImageRecord,ImageSize> images;
+  NativeMetalCachePressure cache_pressure;
+  std::unique_ptr<NativeMetalImageMemo<theft4::render::Image>> image_memo;
+#ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
+  // One bounded, read-only worker at a time. Its captured resources are
+  // immutable snapshots, not frame metadata or Metal allocations.
+  std::future<size_t> astc_prefetch;
+  uint64_t astc_prefetch_batches=0,astc_prefetch_warmed=0;
+#endif
   struct PipelineTemplate {
     theft4::render::Pipeline pipeline;
     theft4::render::Primitive primitive;
@@ -295,6 +303,22 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     ++pressure_evictions;
     resident=native_metal_frame_->buffers.bytes()+native_metal_frame_->images.bytes();
   }
+  if(present.device&&!diagnostic_scan) {
+    auto& pressure=native_metal_frame_->cache_pressure;
+    const uint64_t warnings=light::memory_warnings.load(std::memory_order_relaxed);
+    if(pressure.Observe(warnings,resident)) {
+      REXLOG_INFO("gta4-metal-cache-pressure: warning={} frame={} cache-bytes={} trim-request-bytes={}",
+        warnings,active_texture_frame_,resident,pressure.remaining());
+    }
+    const size_t trimmed=pressure.Trim(native_metal_frame_->buffers,native_metal_frame_->images);
+    if(trimmed) {
+      const size_t after=native_metal_frame_->buffers.bytes()+native_metal_frame_->images.bytes();
+      REXLOG_INFO("gta4-metal-cache-pressure: frame={} evictions={} cache-before-bytes={} cache-after-bytes={} trim-remaining-bytes={}",
+        active_texture_frame_,trimmed,resident,after,pressure.remaining());
+      pressure_evictions+=trimmed;
+      resident=after;
+    }
+  }
   sweep_done=tick();
   NativeMetalFrameState next;
   next.surfaces=std::move(native_metal_frame_->surfaces);next.textures=std::move(native_metal_frame_->textures);
@@ -315,6 +339,74 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   SetNativeWorkerDiagnosticPhase(NativeWorkerDiagnosticPhase::kFramePlanning);
   auto plan=std::make_shared<r::FramePlan>();plan->sequence=++next_native_metal_sequence_;
   const auto caps=frame_backend_->Capabilities();
+#ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
+  // Warm only small immutable static BC resources which are not in the
+  // frontend image cache. The normal fetch path is unchanged and never
+  // waits for this future. Restrict scanning and launch frequency to keep
+  // speculation bounded on small iPhones.
+  auto& prefetch_state=*native_metal_frame_;
+  if(prefetch_state.astc_prefetch.valid()&&
+     prefetch_state.astc_prefetch.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+    try {prefetch_state.astc_prefetch_warmed+=prefetch_state.astc_prefetch.get();}
+    catch (...) {} // Optional work must not reject a title frame.
+  }
+  const char* prefetch_enabled=std::getenv("THEFT4_ASTC_PREFETCH");
+  const char* astc_enabled=std::getenv("THEFT4_ASTC_ENABLED");
+  const char* preparation_root=std::getenv("THEFT4_ASTC_PREPARATION_ROOT");
+  if(present.device&&!diagnostic_scan&&caps.astc_textures&&
+     astc_enabled&&std::strcmp(astc_enabled,"1")==0&&preparation_root&&*preparation_root&&
+     (!prefetch_enabled||std::strcmp(prefetch_enabled,"0")!=0)&&
+     !prefetch_state.astc_prefetch.valid()&&active_texture_frame_%4==0&&
+     NativeOptionalMetalWorkAllowed()) {
+    try {
+      using Resource=std::shared_ptr<const NativeTextureResource>;
+      using Job=std::pair<Resource,theft4::astc::BcFormat>;
+      std::vector<Job> jobs;
+      jobs.reserve(8);
+      size_t scanned=0;
+      for(const auto& command:current_frame_) {
+        if(++scanned>256||jobs.size()>=8)break;
+        for(const auto& texture:command.textures) {
+          if(jobs.size()>=8)break;
+          if(!texture||texture->gpu_produced||texture->payload.empty()||
+             texture->payload.size()>256*1024||texture->mip_levels.size()>128)continue;
+          const auto found=prefetch_state.images.find(texture->generation);
+          if(found!=prefetch_state.images.end()&&!found->second.resource.expired())continue;
+          if(std::any_of(jobs.begin(),jobs.end(),[&](const Job& job){
+             return job.first->generation==texture->generation;}))continue;
+          const auto format=ConvertTextureFormat(texture->info.format);
+          if(format!=VK_FORMAT_BC1_RGBA_UNORM_BLOCK&&format!=VK_FORMAT_BC2_UNORM_BLOCK&&
+             format!=VK_FORMAT_BC3_UNORM_BLOCK)continue;
+          const auto bc_format=format==VK_FORMAT_BC1_RGBA_UNORM_BLOCK?theft4::astc::BcFormat::kBc1:
+              format==VK_FORMAT_BC2_UNORM_BLOCK?theft4::astc::BcFormat::kBc2:theft4::astc::BcFormat::kBc3;
+          jobs.emplace_back(NativeResourceView<NativeTextureResource>(texture).Share(),bc_format);
+        }
+      }
+      if(!jobs.empty()) {
+        prefetch_state.astc_prefetch=std::async(std::launch::async,
+          [jobs=std::move(jobs),root=std::filesystem::path(preparation_root)] {
+#if defined(__APPLE__) && defined(__MACH__)
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+#endif
+            size_t warmed=0;
+            for(const auto& [resource,format]:jobs) {
+              try {
+                std::vector<theft4::astc::Mip> mips;
+                mips.reserve(resource->mip_levels.size());
+                for(const auto& m:resource->mip_levels)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
+                    m.layer_count,m.buffer_row_length,m.buffer_image_height,size_t(m.payload_offset),size_t(m.payload_size)});
+                const theft4::astc::Input input{format,resource->content_hash,resource->info.width+1,
+                    resource->info.height+1,resource->payload,mips};
+                warmed+=theft4::astc::PrefetchRuntimeCache(input,root)?1:0;
+              } catch (...) {} // Keep read-ahead best-effort.
+            }
+            return warmed;
+          });
+        ++prefetch_state.astc_prefetch_batches;
+      }
+    } catch (...) {} // Thread creation or optional allocations may fail.
+  }
+#endif
   // Releases in this batch retire reflection aliases in command order. Failed
   // admission commits neither that registry nor placement/content ownership.
   next.reflections=reflection_resources_;auto& reflections=next.reflections;
@@ -1165,6 +1257,13 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   next.retired_texture_generations=native_metal_frame_->retired_texture_generations;
   next.virtual_journal.FinishBatch();
   next.images=std::move(native_metal_frame_->images);
+  next.cache_pressure=native_metal_frame_->cache_pressure;
+  next.image_memo=std::move(native_metal_frame_->image_memo);
+#ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
+  next.astc_prefetch=std::move(native_metal_frame_->astc_prefetch);
+  next.astc_prefetch_batches=native_metal_frame_->astc_prefetch_batches;
+  next.astc_prefetch_warmed=native_metal_frame_->astc_prefetch_warmed;
+#endif
   next.pipelines=std::move(native_metal_frame_->pipelines);
   next.vertex_conversions=std::move(native_metal_frame_->vertex_conversions);
   next.samplers=std::move(native_metal_frame_->samplers);
@@ -1190,6 +1289,12 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
       (lower_done-copy_done)*scale,(validate_done-lower_done)*scale,(submit_done-validate_done)*scale,
       (tick()-submit_done)*scale,current_frame_.size(),plan->commands.size(),plan->surfaces.size(),next.buffers.size(),next.images.size(),
       next.index_ranges.Hits(),next.index_ranges.ScannedIndices(),next.pipeline_hits,next.pipeline_misses,next.samplers.size());
+    if(next.image_memo)REXLOG_INFO("gta4-metal-immutable-image-memo: present={} hits={} misses={}",
+      next.timed_presents,next.image_memo->Hits(),next.image_memo->Misses());
+#ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
+    REXLOG_INFO("gta4-metal-astc-prefetch: present={} batches={} warmed={}",
+      next.timed_presents,next.astc_prefetch_batches,next.astc_prefetch_warmed);
+#endif
     const auto& d=native_metal_frame_->draw_timing;
     REXLOG_INFO("gta4-metal-draw-performance: present={} pipeline-ms={:.3f} constants-ms={:.3f} vertices-ms={:.3f} indices-ms={:.3f} fetches-ms={:.3f} validate-ms={:.3f}",
       next.timed_presents,d.pipeline*scale,d.constants*scale,d.vertices*scale,d.indices*scale,d.fetches*scale,d.validate*scale);
