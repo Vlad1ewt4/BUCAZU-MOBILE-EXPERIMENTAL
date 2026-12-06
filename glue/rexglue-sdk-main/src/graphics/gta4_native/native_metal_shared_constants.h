@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstddef>
+#include <utility>
 #include <memory>
 
 namespace rex::graphics::gta4_native {
@@ -16,27 +18,46 @@ struct NativeMetalSharedConstantKey {
   bool operator==(const NativeMetalSharedConstantKey&) const = default;
 };
 
-// Worker-owned single-entry memo. A miss keeps the preceding entry intact;
-// Remember is called only after the immutable payload was produced. Weak
-// context ownership avoids retaining an environment's guest snapshots.
+// P15: bounded worker-local memo for alternating material/shared banks.
+// Exact input and owner equality is required; misses do not mutate entries.
+// Immutable payloads remain independently owned by accepted draws.
 template<class Payload,class Context> class NativeMetalSharedConstantMemo {
  public:
+  static constexpr std::size_t kCapacity=8;
   std::shared_ptr<const Payload> Find(const NativeMetalSharedConstantKey& key,
       const std::shared_ptr<const Context>& context) const {
-    if(!payload_||key!=key_||context.get()!=context_pointer_||
-       context_.owner_before(context)||context.owner_before(context_))return {};
-    return payload_;
+    for(std::size_t offset=0;offset<count_;++offset) {
+      const auto& entry=entries_[(next_+kCapacity-1-offset)%kCapacity];
+      if(Matches(entry,key,context))return entry.payload;
+    }
+    return {};
   }
   void Remember(const NativeMetalSharedConstantKey& key,
       const std::shared_ptr<const Context>& context,std::shared_ptr<const Payload> payload) {
     if(!payload)return;
-    key_=key;context_pointer_=context.get();context_=context;payload_=std::move(payload);
+    // Do not leave older duplicate entries behind if a caller replaces a value.
+    for(std::size_t offset=0;offset<count_;++offset) {
+      auto& entry=entries_[(next_+kCapacity-1-offset)%kCapacity];
+      if(Matches(entry,key,context)){entry.payload=std::move(payload);return;}
+    }
+    entries_[next_]={key,context.get(),context,std::move(payload)};
+    next_=(next_+1)%kCapacity;
+    if(count_<kCapacity)++count_;
   }
   void Clear(){*this={};}
  private:
-  NativeMetalSharedConstantKey key_;
-  const Context* context_pointer_=nullptr;
-  std::weak_ptr<const Context> context_;
-  std::shared_ptr<const Payload> payload_;
+  struct Entry {
+    NativeMetalSharedConstantKey key{};
+    const Context* context_pointer=nullptr;
+    std::weak_ptr<const Context> context;
+    std::shared_ptr<const Payload> payload;
+  };
+  static bool Matches(const Entry& entry,const NativeMetalSharedConstantKey& key,
+      const std::shared_ptr<const Context>& context) {
+    return entry.payload&&entry.context_pointer==context.get()&&
+        !entry.context.owner_before(context)&&!context.owner_before(entry.context)&&entry.key==key;
+  }
+  std::array<Entry,kCapacity> entries_{};
+  std::size_t next_=0,count_=0;
 };
 }
