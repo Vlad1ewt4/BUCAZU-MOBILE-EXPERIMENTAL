@@ -44,11 +44,6 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
   if(!native_metal_frame_||!frame_backend_)return reject("Metal fetch CPU state unavailable");
   const auto caps=frame_backend_->Capabilities();output={};
   struct FetchPacket {r::Fetch fetch;std::optional<r::SampledSurfaceView> produced;} packet;
-  const auto make_bytes=[&](std::span<const uint8_t> data,std::array<uint64_t,4> conversion)->std::shared_ptr<const r::Bytes> {
-    if(data.empty()||data.size()>64*1024*1024)return {};
-    auto bytes=std::make_shared<r::Bytes>();bytes->generation=++next_native_metal_allocation_;
-    bytes->conversion=conversion;bytes->value.assign(data.begin(),data.end());return bytes;
-  };
     const auto resource=resource_view.Share();std::shared_ptr<NativeTextureImage> metadata;
     if(resource) {
       if(resource->gpu_produced) {
@@ -78,6 +73,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
           return reject("Metal static texture format unavailable");
         std::span<const uint8_t> payload=resource->payload;
         std::vector<r::source::TextureUploadMip> mips;
+        mips.reserve(resource->mip_levels.size());
         for(const auto& m:resource->mip_levels)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
             m.layer_count,m.buffer_row_length,m.buffer_image_height,m.payload_offset,m.payload_size});
 #ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
@@ -86,6 +82,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         const char* setting=std::getenv("THEFT4_ASTC_ENABLED");const bool astc=setting&&std::strcmp(setting,"1")==0;
         if(bc&&(!caps.bc_textures||astc)) {
           std::vector<theft4::astc::Mip> input_mips;
+          input_mips.reserve(mips.size());
           for(const auto& m:mips)input_mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,m.layer_count,
               m.buffer_row_length,m.buffer_image_height,size_t(m.payload_offset),size_t(m.payload_size)});
           const auto bc_format=format==VK_FORMAT_BC1_RGBA_UNORM_BLOCK?theft4::astc::BcFormat::kBc1:
@@ -114,8 +111,23 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
             m.view_type==VK_IMAGE_VIEW_TYPE_3D?resource->info.depth+1:1,
             m.view_type==VK_IMAGE_VIEW_TYPE_2D_ARRAY?resource->info.depth+1:1,m.mip_levels};
         if(!r::source::DecodeImageUpload(sampled,mips,payload.size(),*image,error))return false;
-        image->source=make_bytes(payload,{uint64_t(format),m.width,m.height,m.mip_levels});
-        if(!image->source)return reject("Metal static image packet allocation failed");
+        // DecodeImageUpload has validated the mip ranges. Converted payloads
+        // already own their storage: transfer it instead of copying the whole
+        // ASTC/RGBA image on the render worker. Original BC remains a copy of
+        // the immutable guest resource, as before.
+        if(payload.empty()||payload.size()>64*1024*1024)
+          return reject("Metal static image packet allocation failed");
+        auto bytes=std::make_shared<r::Bytes>();
+        bytes->generation=++next_native_metal_allocation_;
+        bytes->conversion={uint64_t(format),m.width,m.height,m.mip_levels};
+#ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
+        if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc)
+          bytes->value=std::move(prepared.converted.payload);
+        else
+#endif
+          bytes->value.assign(payload.begin(),payload.end());
+        // The span is no longer used after ownership transfer.
+        image->source=std::move(bytes);
         metadata=std::shared_ptr<NativeTextureImage>(std::move(description.image));metadata->source.reset();
         native_metal_frame_->images.Store(resource->generation,{NativeResourceView<NativeTextureResource>(resource).Share(),image,metadata,next_native_metal_sequence_});
         packet.fetch.image=std::move(image);
