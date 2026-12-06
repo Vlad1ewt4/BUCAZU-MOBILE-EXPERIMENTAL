@@ -11,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
 #include <tuple>
 #include <mutex>
 #include <thread>
@@ -309,7 +310,10 @@ struct RuntimeCacheEntry {
   size_t charge = 0;
 };
 std::mutex runtime_cache_mutex;
-std::list<RuntimeCacheEntry> runtime_cache;
+// Immutable entries can be pinned briefly by a reader without holding the
+// global LRU lock across filesystem calls or texture payload copies.
+using RuntimeEntryPtr = std::shared_ptr<const RuntimeCacheEntry>;
+std::list<RuntimeEntryPtr> runtime_cache;
 size_t runtime_cache_bytes = 0;
 
 bool RuntimeLayoutMatches(const RuntimeCacheEntry& entry, const Input& input) {
@@ -317,31 +321,47 @@ bool RuntimeLayoutMatches(const RuntimeCacheEntry& entry, const Input& input) {
       std::equal(entry.source_mips.begin(), entry.source_mips.end(), input.mips.begin(),
                  [](const Mip& a, const Mip& b) { return MipIdentity(a) == MipIdentity(b); });
 }
-void EraseRuntimeEntry(std::list<RuntimeCacheEntry>::iterator it) {
-  runtime_cache_bytes -= it->charge;
+void EraseRuntimeEntry(std::list<RuntimeEntryPtr>::iterator it) {
+  runtime_cache_bytes -= (*it)->charge;
   runtime_cache.erase(it);
 }
 bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
                       Prepared* output) {
-  std::lock_guard lock(runtime_cache_mutex);
-  for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
-    if (it->path != path) continue;
-    RuntimeCacheStamp stamp;
-    if (!RuntimeLayoutMatches(*it, input) || !ReadRuntimeStamp(path, stamp) ||
-        !(it->stamp == stamp)) {
+  RuntimeEntryPtr entry;
+  {
+    std::lock_guard lock(runtime_cache_mutex);
+    for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
+      if ((*it)->path != path) continue;
+      if (!RuntimeLayoutMatches(**it, input)) {
+        EraseRuntimeEntry(it);
+        return false;
+      }
+      entry = *it;
+      break;
+    }
+  }
+  if (!entry) return false;
+  RuntimeCacheStamp stamp;
+  const bool valid = ReadRuntimeStamp(path, stamp) && entry->stamp == stamp;
+  {
+    std::lock_guard lock(runtime_cache_mutex);
+    // A concurrent clear/eviction/replacement wins. Never erase or promote
+    // a newer entry merely because it has the same path.
+    const auto it = std::find(runtime_cache.begin(), runtime_cache.end(), entry);
+    if (it == runtime_cache.end()) return false;
+    if (!valid) {
       EraseRuntimeEntry(it);
       return false;
     }
-    if (output) {
-      *output = it->prepared;
-      output->runtime_cache_hit = true;
-      runtime_cache.splice(runtime_cache.begin(), runtime_cache, it);
-    }
-    // A speculative prefetch must not copy bytes or promote already warm
-    // entries. Only actual demand changes their LRU order.
-    return true;
+    if (output) runtime_cache.splice(runtime_cache.begin(), runtime_cache, it);
   }
-  return false;
+  // Speculative reads neither copy payloads nor promote entries. Demand owns
+  // a stable immutable snapshot until the copy completes.
+  if (output) {
+    *output = entry->prepared;
+    output->runtime_cache_hit = true;
+  }
+  return true;
 }
 void StoreRuntimeCache(const std::filesystem::path& path, const Input& input,
                        const Prepared& prepared, const RuntimeCacheStamp& stamp) {
@@ -349,24 +369,26 @@ void StoreRuntimeCache(const std::filesystem::path& path, const Input& input,
       prepared.payload.size() > kRuntimeCacheMaxPayload) return;
   RuntimeCacheEntry entry{path, stamp,
       std::vector<Mip>(input.mips.begin(), input.mips.end()), prepared, 0};
-  entry.charge = sizeof(RuntimeCacheEntry) + entry.prepared.payload.capacity() +
+  entry.charge = sizeof(RuntimeCacheEntry) + sizeof(RuntimeEntryPtr) +
+      entry.prepared.payload.capacity() +
       (entry.source_mips.capacity() + entry.prepared.mips.capacity()) * sizeof(Mip) +
       entry.path.native().size() * sizeof(std::filesystem::path::value_type);
   if (entry.charge > kRuntimeCacheBudget) return;
+  auto owner = std::make_shared<const RuntimeCacheEntry>(std::move(entry));
   std::lock_guard lock(runtime_cache_mutex);
   for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
-    if (it->path == path) {
+    if ((*it)->path == path) {
       EraseRuntimeEntry(it);
       break;
     }
   }
   while (!runtime_cache.empty() &&
          (runtime_cache.size() >= kRuntimeCacheMaxEntries ||
-          runtime_cache_bytes > kRuntimeCacheBudget - entry.charge)) {
+          runtime_cache_bytes > kRuntimeCacheBudget - owner->charge)) {
     EraseRuntimeEntry(std::prev(runtime_cache.end()));
   }
-  runtime_cache.push_front(std::move(entry));
-  runtime_cache_bytes += runtime_cache.front().charge;
+  runtime_cache.push_front(std::move(owner));
+  runtime_cache_bytes += runtime_cache.front()->charge;
 }
 void ClearRuntimeCache() {
   std::lock_guard lock(runtime_cache_mutex);
