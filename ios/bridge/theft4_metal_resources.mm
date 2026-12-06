@@ -206,14 +206,26 @@ bool Validate(const Shape& s,std::span<const uint8_t> bytes,std::span<const Text
   if (s.levels>std::bit_width(largest)) return reject("Too many immutable Metal texture mip levels");
   const NSUInteger slices=cube ? s.layers*6 : array ? s.layers : 1;
   if (uploads.size()!=slices*s.levels) return reject("Immutable Metal texture requires every mip and slice");
-  std::vector<bool> seen(uploads.size());
+  // Most 2D textures have far fewer than 64 subresources. Keep their
+  // duplicate detection on the stack instead of allocating a vector per
+  // upload. Large arrays still use the original dynamically sized bitset.
+  uint64_t seen_inline=0;
+  const bool use_inline=uploads.size()<=64;
+  std::vector<bool> seen(use_inline?0:uploads.size());
+  const auto mark_seen=[&](size_t index) {
+    if(use_inline) {
+      const uint64_t bit=uint64_t{1}<<index;
+      const bool duplicate=(seen_inline&bit)!=0;
+      seen_inline|=bit;return duplicate;
+    }
+    const bool duplicate=seen[index];seen[index]=true;return duplicate;
+  };
   for (const auto& u:uploads) {
     if (u.level>=s.levels || u.slice>=slices ||
         u.width!=std::max(NSUInteger(1),s.width>>u.level) ||
         u.height!=std::max(NSUInteger(1),s.height>>u.level) ||
         u.depth!=(volume ? std::max(NSUInteger(1),s.depth>>u.level) : 1) ||
-        seen[u.slice*s.levels+u.level]) return reject("Invalid or repeated immutable Metal texture subresource");
-    seen[u.slice*s.levels+u.level]=true;
+        mark_seen(u.slice*s.levels+u.level)) return reject("Invalid or repeated immutable Metal texture subresource");
     const size_t columns=(u.width+block.width-1)/block.width, rows=(u.height+block.height-1)/block.height;
     size_t row_bytes=0,image_bytes=0,preceding_images=0,preceding_rows=0;
     if (!Multiply(columns,block.bytes,row_bytes) || u.bytes_per_row<row_bytes ||

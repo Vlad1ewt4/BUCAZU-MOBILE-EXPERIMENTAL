@@ -52,6 +52,25 @@ jobs:
             ios/bridge/theft4_render_plan.cpp -o "$RUNNER_TEMP/frame-surface-test"
           "$RUNNER_TEMP/frame-surface-test"
 
+      - name: Verify experimental optimization contracts
+        run: |
+          set -e
+          for test in theft4_metal_image_memo_test theft4_parallel_index_copy_test theft4_metal_thermal_gate_test; do
+            c++ -std=c++20 -O2 -UNDEBUG -pthread -Iglue/rexglue-sdk-main/src/graphics/gta4_native -Iios/bridge "tests/ios/$test.cpp" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+
+      - name: Build Metal shader tools
+        run: |
+          cmake -S tools/direct-metal \
+            -B out/direct-metal/build \
+            -DCMAKE_BUILD_TYPE=Release
+
+          cmake --build out/direct-metal/build \
+            --parallel 2
+
+          out/direct-metal/build/metal_vertex_conversion_test
+
       - name: Download compatible XeniOS
         run: |
           git clone --no-checkout \
@@ -103,15 +122,6 @@ jobs:
             --target MoltenVK MoltenVK_Common \
             MoltenVK_ShaderConverter \
             spirv-cross SPIRV-Tools-static \
-            --parallel 2
-
-      - name: Build Metal shader tools
-        run: |
-          cmake -S tools/direct-metal \
-            -B out/direct-metal/build \
-            -DCMAKE_BUILD_TYPE=Release
-
-          cmake --build out/direct-metal/build \
             --parallel 2
 
       - name: Compile Metal shaders

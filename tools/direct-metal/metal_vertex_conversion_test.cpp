@@ -4,6 +4,7 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 #include "native_metal_vertex_conversion.h"
+#include "native_parallel_index_copy.h"
 #include "native_frame_scheduling.h"
 #include "native_incremental_owner_cache.h"
 #include "native_shared_geometry_payload.h"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -26,6 +28,15 @@ struct Declaration {std::vector<VertexElement> elements;uint64_t content_hash=1;
 struct Shader {std::vector<Input> vertex_inputs;uint64_t hash=1;};
 namespace xenos {constexpr uint32_t kVertexIndexMask=0xFFFFFF;}
 static uint64_t NextNativeTraceDiagnosticCount(std::atomic<uint64_t>& value){return ++value;}
+// The production cache body is extracted by CMake. Provide only its
+// platform-independent admission dependencies in this standalone host test.
+namespace rex::diagnostics {
+enum class Category {kNativeTrace};
+static bool trace_enabled=false;
+static bool IsEnabled(Category) {return trace_enabled;}
+}
+static bool optional_metal_work_allowed=true;
+static bool NativeOptionalMetalWorkAllowed() {return optional_metal_work_allowed;}
 namespace profile {
 enum class CpuOp {kIndexConvert};
 template<class F> decltype(auto) CpuCall(CpuOp,F&& fn){return fn();}
@@ -63,6 +74,7 @@ struct Gta4NativeGraphicsSystem {
   };
   static constexpr uint32_t kVertexStreamCount=16;
   uint32_t active_texture_frame_=1;
+  bool frame_backend_=true; // Standalone test models an attached Metal backend.
   uint64_t next_native_metal_allocation_=0,next_native_metal_sequence_=0;
   const NativeBufferResource::ConvertedVertexPayload* PrepareConvertedVertexPayload(
       const NativeBufferResource*,const NativePipelineState&,uint32_t,
@@ -343,6 +355,35 @@ static void SharedOwnership() {
   assert(invalid.data()==original&&invalid.size()==3);
   std::cout<<"shared geometry ownership: passed (allocation identity, three-recipe cycling, eviction, escaped draws, index widths)\n";
 }
+static void ParallelIndexDifferential() {
+  Gta4NativeGraphicsSystem system;
+  for(bool index32:{false,true}) {
+    Resource source;
+    source.payload.resize(native_parallel_index_copy::kMinimumBytes+3);
+    for(size_t i=0;i<source.payload.size();++i)
+      source.payload[i]=uint8_t(i*13+i/97);
+    std::vector<uint8_t> expected(source.payload.size()),parallel(source.payload.size());
+    CopyGuestIndicesToHost(expected.data(),source.payload.data(),expected.size(),index32);
+    assert(native_parallel_index_copy::TryCopy(parallel.data(),source.payload.data(),
+        parallel.size(),index32,CopyGuestIndicesToHost));
+    assert(parallel==expected);
+    // Exercise the production cache body, including all admission fallbacks.
+    for(int mode=0;mode<4;++mode) {
+      ++system.active_texture_frame_;
+      system.frame_backend_=mode!=1;
+      rex::diagnostics::trace_enabled=mode==2;
+      optional_metal_work_allowed=mode!=3;
+      Resource candidate;
+      candidate.payload=source.payload;
+      const auto& actual=system.PrepareConvertedIndexPayload(&candidate,index32);
+      assert(actual==expected);
+      assert(system.PrepareConvertedIndexPayload(&candidate,index32).data()==actual.data());
+    }
+  }
+  rex::diagnostics::trace_enabled=false;
+  optional_metal_work_allowed=true;
+  std::cout<<"parallel index differential: passed (live conversion, cache, admission fallbacks)\n";
+}
 static void GeometryPublicationBenchmark(bool reverse=false) {
   Declaration declaration{{{0,0,0x2C2359,0,0},{0,4,0x1A2187,3,0}}};
   Shader shader{{{0,Numeric::kFloat},{4,Numeric::kFloat}}};
@@ -396,5 +437,5 @@ static void GeometryPublicationBenchmark(bool reverse=false) {
   };
   const auto first=run(reverse);const auto second=run(!reverse);assert(first==second);
 }
-int main(int argc,char** argv){Differential();RecipeDifferential();RecipeBenchmark();SharedOwnership();Benchmark();
+int main(int argc,char** argv){Differential();RecipeDifferential();RecipeBenchmark();SharedOwnership();ParallelIndexDifferential();Benchmark();
   GeometryPublicationBenchmark(argc>1&&std::strcmp(argv[1],"--reverse-publication")==0);}

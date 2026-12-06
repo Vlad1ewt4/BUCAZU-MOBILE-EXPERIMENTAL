@@ -132,6 +132,13 @@ struct FrameAdapter::Impl {
     }
     auto& entry=it->second;
     if(entry.external)return entry.texture;
+    // A full, single-subresource color 2D view is the original allocation.
+    // Avoid a view object and a map lookup for common render targets. Mip,
+    // array, depth/stencil and multisample views keep their existing path.
+    if(view.aspect==render::Aspect::Color&&view.level==0&&view.slice==0&&
+       entry.descriptor.kind==render::ImageKind::Texture2D&&
+       entry.descriptor.levels==1&&entry.descriptor.layers==1&&entry.descriptor.samples==1)
+      return entry.texture;
     if(auto found=entry.views.find(view);found!=entry.views.end())return found->second;
     if(entry.descriptor.samples>1)return entry.texture;
     // Select the exact mip and layer for both attachment and sampled aliases.
@@ -194,6 +201,14 @@ struct FrameAdapter::Impl {
     // Host resolve shaders sample a multisample allocation directly. Preserve
     // its texture type when constructing a ranged or swizzled sampling view.
     const auto texture_type=entry.descriptor.samples>1 ? MTLTextureType2DMultisample : Type(view.kind);
+    // No format or channel reinterpretation, and the range spans exactly
+    // the single subresource. Sampling the original allocation is equivalent.
+    if(view.aspect==render::Aspect::Color&&view.kind==render::ImageKind::Texture2D&&
+       entry.descriptor.kind==render::ImageKind::Texture2D&&entry.descriptor.samples==1&&
+       entry.descriptor.levels==1&&entry.descriptor.layers==1&&
+       view.level==0&&view.levels==1&&view.slice==0&&view.slices==1&&
+       view.swizzle==identity&&format==entry.texture.pixelFormat)
+      return entry.texture;
     id<MTLTexture> texture=nil;
     if(view.swizzle==identity) {
       texture=[entry.texture newTextureViewWithPixelFormat:format textureType:texture_type
