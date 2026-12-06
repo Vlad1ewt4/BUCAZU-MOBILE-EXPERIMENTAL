@@ -723,6 +723,23 @@ static void bootEvent(void *context, const char *event) {
 #endif
 
 @implementation Theft4ViewController
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return _gamePresentation ? UIInterfaceOrientationMaskLandscape : [super supportedInterfaceOrientations];
+}
+- (BOOL)shouldAutorotate { return YES; }
+- (void)lockGameOrientation {
+    if (@available(iOS 16.0, *)) {
+        [self setNeedsUpdateOfSupportedInterfaceOrientations];
+        UIWindowScene *scene = self.view.window.windowScene;
+        if (scene) {
+            UIWindowSceneGeometryPreferencesIOS *preferences =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+            [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError *error) {
+                NSLog(@"BUCAZU landscape request: %@", error);
+            }];
+        }
+    }
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     [NSNotificationCenter.defaultCenter addObserver:self
@@ -2488,6 +2505,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (_gamePresentation) return;
     [_bringupOverlay retireScene];
     _gamePresentation = YES;
+    [self lockGameOrientation];
     self.controllerUserInteractionEnabled = NO;
     [UIView animateWithDuration:0.2 animations:^{
         self->_bringupOverlay.alpha = 0.0;
