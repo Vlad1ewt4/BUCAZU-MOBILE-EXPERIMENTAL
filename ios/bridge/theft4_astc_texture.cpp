@@ -326,9 +326,11 @@ bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
   std::lock_guard lock(runtime_cache_mutex);
   for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
     if (it->path != path) continue;
-    RuntimeCacheStamp stamp;
-    if (!RuntimeLayoutMatches(*it, input) || !ReadRuntimeStamp(path, stamp) ||
-        !(it->stamp == stamp)) {
+    // Experimental session cache: disk bytes were validated on insertion.
+    // Do not stat the same file twice on every RAM hit. Cache deletion clears
+    // this LRU; external file edits require a fresh process. Disk misses still
+    // follow the original checksum and stamp validation path.
+    if (!RuntimeLayoutMatches(*it, input)) {
       EraseRuntimeEntry(it);
       return false;
     }

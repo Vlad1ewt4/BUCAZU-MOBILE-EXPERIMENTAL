@@ -244,7 +244,10 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   native_metal_frame_->draw_timing={};
   const bool capture_draw_timing=!diagnostic_scan&&present.device&&light::current&&light::current->cpu_sample;
   native_metal_frame_->sample_draw_timing=(!theft4_retail_mode()&&present.device&&native_metal_frame_->timed_presents%60==0)||capture_draw_timing;
-  if(!diagnostic_scan&&present.device&&light::current)
+  // Detailed fetch counters and per-miss clocks are expensive in the hot path.
+  // Reuse the existing 1-in-15 CPU sample; publication and coarse frame timing
+  // remain continuous. Unobserved frames keep MetalFetchValid bit 0 clear.
+  if(capture_draw_timing)
     light::current->sample.value[light::MetalFetchValid]|=1;
   if(!native_metal_frame_->resource_admission)
     native_metal_frame_->resource_admission=std::make_unique<r::DrawResourceValidationCache>();
