@@ -40,6 +40,7 @@ struct Prepared {
   std::vector<Mip> mips;
   bool cache_hit = false;
   bool cache_persisted = false;
+  bool runtime_cache_hit = false;  // Reused a validated on-disk ASTC result in this session.
 };
 
 // A renderer supplies capabilities and settings. Preparation never queries a

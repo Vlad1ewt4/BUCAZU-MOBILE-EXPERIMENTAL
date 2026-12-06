@@ -2,6 +2,7 @@
 #include <astcenc.h>
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -29,6 +30,18 @@ int main() {
       Mip{0, 4, 4, 1, 0, 1, 4, 4, 0, 8},
       Mip{1, 2, 2, 1, 0, 1, 4, 4, 8, 8}};
   const Input input{BcFormat::kBc1, 0x0123456789ABCDEFull, 4, 4, bc1, mips};
+  Check(TextureCacheKey(input) == "0123456789abcdef-1-4x4-2",
+        "Prepared cache key format changed");
+  auto key_probe = input;
+  key_probe.content_hash = 0;
+  key_probe.format = BcFormat::kBc3;
+  key_probe.width = 4096;
+  key_probe.height = 8192;
+  Check(TextureCacheKey(key_probe) == "0000000000000000-3-4096x8192-2",
+        "Prepared cache key zero padding or numeric base changed");
+  key_probe.content_hash = UINT64_MAX;
+  Check(TextureCacheKey(key_probe) == "ffffffffffffffff-3-4096x8192-2",
+        "Prepared cache key truncated a full-width hash");
   Prepared decoded;
   Check(DecodeToRgba8(input, decoded, &error), "BC1 decoding failed");
   Check(decoded.payload.size() == 80 && decoded.mips.size() == 2,
@@ -123,8 +136,9 @@ int main() {
           "Backend preparation did not reuse its persisted cache");
     astc.rgba8_supported = false;
     Check(PrepareForBackend(input, astc, route, &error) && route.storage == PayloadStorage::Astc4x4 &&
-              route.outcome == PreparationOutcome::AstcCacheHit,
-          "Supported ASTC route incorrectly requires RGBA capability");
+              route.outcome == PreparationOutcome::AstcCacheHit &&
+              route.converted.runtime_cache_hit && route.converted.payload == encoded_payload,
+          "Runtime cache did not preserve bytes or incorrectly required RGBA capability");
     astc.rgba8_supported = true;
     const auto cache_file = policy_root / "astc-v1" / (TextureCacheKey(input) + ".bin");
     const auto persisted_bytes = fs::file_size(cache_file);
@@ -177,6 +191,28 @@ int main() {
               std::string(OutcomeName(PreparationOutcome::RgbaControl)) == "rgba8-control" &&
               std::string(OutcomeName(PreparationOutcome::RgbaFallback)) == "rgba8-fallback",
           "Backend telemetry no longer matches prepared installation reports");
+    // Offline reads must not use the runtime cache. A replaced disk entry
+    // must also be revalidated on the runtime path.
+    const auto old_stamp = fs::last_write_time(cache_file);
+    {
+      std::fstream file(cache_file, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekg(-1, std::ios::end);
+      const char last = char(file.get());
+      file.seekp(-1, std::ios::end);
+      file.put(char(last ^ 0xFF));
+    }
+    fs::last_write_time(cache_file, old_stamp - std::chrono::seconds(5));
+    Check(PrepareForBackend(input, astc, route, &error) &&
+              route.outcome == PreparationOutcome::AstcEncoded &&
+              !route.converted.runtime_cache_hit && route.converted.payload == encoded_payload,
+          "Runtime cache hid a changed or corrupt disk entry");
+    Check(PrepareForBackend(input, astc, route, &error) &&
+              PrepareForBackend(input, astc, route, &error) && route.converted.runtime_cache_hit,
+          "Runtime cache did not refill after rebuilding");
+    Check(DeletePreparedCache(policy_root, &error) &&
+              PrepareForBackend(input, astc, route, &error) &&
+              route.outcome == PreparationOutcome::AstcEncoded && !route.converted.runtime_cache_hit,
+          "Deleting prepared textures did not invalidate runtime results");
   }
 
   const auto cache_path = root / "astc-v1" /

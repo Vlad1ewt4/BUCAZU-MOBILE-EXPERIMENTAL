@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <charconv>
 #include <cstring>
 #include <fstream>
-#include <iomanip>
+#include <iterator>
 #include <limits>
+#include <list>
+#include <tuple>
 #include <mutex>
-#include <sstream>
 #include <thread>
 #include <unordered_set>
 #include <unordered_map>
@@ -80,11 +82,23 @@ uint64_t Checksum(std::span<const uint8_t> bytes) {
 }
 
 std::string CacheKey(const Input& input) {
-  std::ostringstream out;
-  out << std::hex << std::setfill('0') << std::setw(16) << input.content_hash
-      << '-' << uint32_t(input.format) << '-' << std::dec << input.width << 'x'
-      << input.height << '-' << input.mips.size();
-  return out.str();
+  // Keep the persisted schema byte-for-byte identical: hash and format
+  // are lowercase hex, dimensions and mip count are decimal.
+  char digits[32];
+  const auto hex_hash = std::to_chars(digits, digits + sizeof(digits), input.content_hash, 16);
+  std::string key;
+  key.reserve(64);
+  key.append(16 - size_t(hex_hash.ptr - digits), '0');
+  key.append(digits, hex_hash.ptr);
+  const auto append_number = [&](uint64_t value, int base) {
+    const auto result = std::to_chars(digits, digits + sizeof(digits), value, base);
+    key.append(digits, result.ptr);
+  };
+  key += '-'; append_number(uint32_t(input.format), 16);
+  key += '-'; append_number(input.width, 10);
+  key += 'x'; append_number(input.height, 10);
+  key += '-'; append_number(input.mips.size(), 10);
+  return key;
 }
 
 bool ValidInput(const Input& input, std::string* error) {
@@ -236,6 +250,7 @@ bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& 
             std::streamsize(disk_mips.size() * sizeof(CacheMip)));
   Prepared candidate;
   candidate.format = OutputFormat::kAstc4x4;
+  candidate.mips.reserve(disk_mips.size());
   candidate.payload.resize(size_t(header.payload_size));
   file.read(reinterpret_cast<char*>(candidate.payload.data()),
             std::streamsize(candidate.payload.size()));
@@ -260,6 +275,98 @@ bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& 
   candidate.cache_persisted = true;
   output = std::move(candidate);
   return true;
+}
+
+// Small session-local cache of fully validated disk results. Do not use it
+// during offline preparation: that path must continue validating disk bytes.
+constexpr size_t kRuntimeCacheBudget = 4u * 1024u * 1024u;
+constexpr size_t kRuntimeCacheMaxEntries = 64;
+constexpr size_t kRuntimeCacheMaxPayload = 256u * 1024u;
+
+struct RuntimeCacheStamp {
+  uintmax_t size = 0;
+  std::filesystem::file_time_type modified{};
+  bool operator==(const RuntimeCacheStamp&) const = default;
+};
+bool ReadRuntimeStamp(const std::filesystem::path& path, RuntimeCacheStamp& stamp) {
+  std::error_code ec;
+  stamp.size = std::filesystem::file_size(path, ec);
+  if (ec) return false;
+  stamp.modified = std::filesystem::last_write_time(path, ec);
+  return !ec;
+}
+auto MipIdentity(const Mip& m) {
+  return std::tie(m.level, m.width, m.height, m.depth, m.base_array_layer,
+                  m.layer_count, m.buffer_row_length, m.buffer_image_height,
+                  m.payload_offset, m.payload_size);
+}
+struct RuntimeCacheEntry {
+  std::filesystem::path path;
+  RuntimeCacheStamp stamp;
+  std::vector<Mip> source_mips;
+  Prepared prepared;
+  size_t charge = 0;
+};
+std::mutex runtime_cache_mutex;
+std::list<RuntimeCacheEntry> runtime_cache;
+size_t runtime_cache_bytes = 0;
+
+bool RuntimeLayoutMatches(const RuntimeCacheEntry& entry, const Input& input) {
+  return entry.source_mips.size() == input.mips.size() &&
+      std::equal(entry.source_mips.begin(), entry.source_mips.end(), input.mips.begin(),
+                 [](const Mip& a, const Mip& b) { return MipIdentity(a) == MipIdentity(b); });
+}
+void EraseRuntimeEntry(std::list<RuntimeCacheEntry>::iterator it) {
+  runtime_cache_bytes -= it->charge;
+  runtime_cache.erase(it);
+}
+bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
+                      Prepared& output) {
+  std::lock_guard lock(runtime_cache_mutex);
+  for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
+    if (it->path != path) continue;
+    RuntimeCacheStamp stamp;
+    if (!RuntimeLayoutMatches(*it, input) || !ReadRuntimeStamp(path, stamp) ||
+        !(it->stamp == stamp)) {
+      EraseRuntimeEntry(it);
+      return false;
+    }
+    output = it->prepared;
+    output.runtime_cache_hit = true;
+    runtime_cache.splice(runtime_cache.begin(), runtime_cache, it);
+    return true;
+  }
+  return false;
+}
+void StoreRuntimeCache(const std::filesystem::path& path, const Input& input,
+                       const Prepared& prepared, const RuntimeCacheStamp& stamp) {
+  if (!prepared.cache_hit || prepared.payload.empty() ||
+      prepared.payload.size() > kRuntimeCacheMaxPayload) return;
+  RuntimeCacheEntry entry{path, stamp,
+      std::vector<Mip>(input.mips.begin(), input.mips.end()), prepared, 0};
+  entry.charge = sizeof(RuntimeCacheEntry) + entry.prepared.payload.capacity() +
+      (entry.source_mips.capacity() + entry.prepared.mips.capacity()) * sizeof(Mip) +
+      entry.path.native().size() * sizeof(std::filesystem::path::value_type);
+  if (entry.charge > kRuntimeCacheBudget) return;
+  std::lock_guard lock(runtime_cache_mutex);
+  for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
+    if (it->path == path) {
+      EraseRuntimeEntry(it);
+      break;
+    }
+  }
+  while (!runtime_cache.empty() &&
+         (runtime_cache.size() >= kRuntimeCacheMaxEntries ||
+          runtime_cache_bytes > kRuntimeCacheBudget - entry.charge)) {
+    EraseRuntimeEntry(std::prev(runtime_cache.end()));
+  }
+  runtime_cache.push_front(std::move(entry));
+  runtime_cache_bytes += runtime_cache.front().charge;
+}
+void ClearRuntimeCache() {
+  std::lock_guard lock(runtime_cache_mutex);
+  runtime_cache.clear();
+  runtime_cache_bytes = 0;
 }
 
 bool WriteCache(const std::filesystem::path& path, const Input& input,
@@ -356,6 +463,7 @@ bool DeletePreparedCache(const std::filesystem::path& root, std::string* error) 
     std::filesystem::remove(root / name, ec);
     if (ec) { SetError(error, "Cannot reset texture preparation status."); return false; }
   }
+  ClearRuntimeCache();
   std::filesystem::remove_all(root / "astc-v1", ec);
   cache_usage.erase((root / "astc-v1").string());
   if (ec) { SetError(error, "Some prepared textures could not be deleted. Try again before Play."); return false; }
@@ -366,6 +474,7 @@ bool DecodeToRgba8(const Input& input, Prepared& output, std::string* error) {
   if (!ValidInput(input, error)) return false;
   Prepared candidate;
   candidate.format = OutputFormat::kRgba8;
+  candidate.mips.reserve(input.mips.size());
   std::vector<uint8_t> rgba;
   for (const Mip& source : input.mips) {
     DecodeMip(input, source, rgba);
@@ -385,8 +494,8 @@ bool DecodeToRgba8(const Input& input, Prepared& output, std::string* error) {
   return true;
 }
 
-bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation_root,
-                    Prepared& output, std::string* error) {
+static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& preparation_root,
+                               Prepared& output, std::string* error, bool runtime) {
   if (!ValidInput(input, error)) return false;
   for (const Mip& mip : input.mips) {
     if (mip.depth != 1) {
@@ -395,7 +504,25 @@ bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation
     }
   }
   const auto path = preparation_root / "astc-v1" / (CacheKey(input) + ".bin");
-  if (ReadCache(path, input, output)) return true;
+  size_t runtime_payload_size = 0;
+  if (runtime) {
+    for (const Mip& mip : input.mips) {
+      const uint64_t bytes = uint64_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) * 16;
+      if (bytes > kRuntimeCacheMaxPayload - runtime_payload_size) {
+        runtime = false;
+        break;
+      }
+      runtime_payload_size += size_t(bytes);
+    }
+  }
+  if (runtime && ReadRuntimeCache(path, input, output)) return true;
+  RuntimeCacheStamp before, after;
+  const bool stamped = runtime && ReadRuntimeStamp(path, before);
+  if (ReadCache(path, input, output)) {
+    if (stamped && ReadRuntimeStamp(path, after) && before == after)
+      StoreRuntimeCache(path, input, output, after);
+    return true;
+  }
 
   astcenc_config config{};
   if (astcenc_config_init(ASTCENC_PRF_LDR, 4, 4, 1, ASTCENC_PRE_FAST, 0, &config) !=
@@ -410,6 +537,7 @@ bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation
   }
   Prepared candidate;
   candidate.format = OutputFormat::kAstc4x4;
+  candidate.mips.reserve(input.mips.size());
   std::vector<uint8_t> rgba;
   const astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
   bool success = true;
@@ -448,6 +576,11 @@ bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation
   return true;
 }
 
+bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation_root,
+                    Prepared& output, std::string* error) {
+  return PrepareAstc4x4Impl(input, preparation_root, output, error, false);
+}
+
 bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
                        BackendPayload& output, std::string* error) {
   BackendPayload candidate;
@@ -460,7 +593,7 @@ bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
   std::string preparation_error;
   const bool use_astc = policy.astc_enabled && policy.astc_supported &&
       !policy.preparation_root.empty() &&
-      PrepareAstc4x4(input, policy.preparation_root, candidate.converted, &preparation_error);
+      PrepareAstc4x4Impl(input, policy.preparation_root, candidate.converted, &preparation_error, true);
   if (use_astc) {
     candidate.storage = PayloadStorage::Astc4x4;
     candidate.outcome = candidate.converted.cache_hit ? PreparationOutcome::AstcCacheHit
