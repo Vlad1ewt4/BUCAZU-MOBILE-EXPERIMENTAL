@@ -240,7 +240,10 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   });
   const uint32_t frame_identity=native_metal_frame_->continuity.frame_identity;
   native_metal_frame_->draw_timing={};
-  native_metal_frame_->sample_draw_timing=!theft4_retail_mode()&&present.device&&native_metal_frame_->timed_presents%60==0;
+  const bool capture_draw_timing=!diagnostic_scan&&present.device&&light::current&&light::current->cpu_sample;
+  native_metal_frame_->sample_draw_timing=(!theft4_retail_mode()&&present.device&&native_metal_frame_->timed_presents%60==0)||capture_draw_timing;
+  if(!diagnostic_scan&&present.device&&light::current)
+    light::current->sample.value[light::MetalFetchValid]|=1;
   if(!native_metal_frame_->resource_admission)
     native_metal_frame_->resource_admission=std::make_unique<r::DrawResourceValidationCache>();
   native_metal_frame_->resource_admission->Clear();
@@ -1316,6 +1319,17 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     light::Set(light::Recording, lower_done-copy_done);
     light::Set(light::Finalization, tick()-submit_done);
     light::Set(light::DriverSubmit, submit_done-validate_done);
+    if(native_metal_frame_->sample_draw_timing){
+      auto& values=light::current->sample.value;
+      const auto& timing=native_metal_frame_->draw_timing;
+      values[light::MetalFetchValid]|=2;
+      values[light::MetalDrawPipeline]+=timing.pipeline;
+      values[light::MetalDrawConstants]+=timing.constants;
+      values[light::MetalDrawVertices]+=timing.vertices;
+      values[light::MetalDrawIndices]+=timing.indices;
+      values[light::MetalDrawFetches]+=timing.fetches;
+      values[light::MetalDrawValidate]+=timing.validate;
+    }
   }
   if(!theft4_retail_mode()&&present.device&&next.timed_presents%60==1)
     REXLOG_INFO("gta4-metal-allocation-performance: present={} registry-copies={} pooled-draws={} draw-pages={} recycled-draws={} fallback-draws={} draw-arena-bytes={}",

@@ -42,11 +42,17 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
   namespace r=theft4::render;
   const auto reject=[&](const char* reason){error=reason;return false;};
   if(!native_metal_frame_||!frame_backend_)return reject("Metal fetch CPU state unavailable");
+  auto* capture=light::current;
+  if(capture&&!(capture->sample.value[light::MetalFetchValid]&1))capture=nullptr;
+  const bool sample_sampler=capture&&native_metal_frame_->sample_draw_timing;
+  const auto count=[&](size_t field){if(capture)++capture->sample.value[field];};
+  count(light::MetalFetchCalls);
   const auto caps=frame_backend_->Capabilities();output={};
   struct FetchPacket {r::Fetch fetch;std::optional<r::SampledSurfaceView> produced;} packet;
     const auto resource=resource_view.Share();std::shared_ptr<NativeTextureImage> metadata;
     if(resource) {
       if(resource->gpu_produced) {
+        count(light::MetalProducedFetches);
         const auto found=frame_state.textures.find(resource->generation);
         if(found==frame_state.textures.end())return reject("Metal GPU-produced fetch allocation missing");
         metadata=found->second.description;const auto& surface=*found->second.owner;
@@ -65,9 +71,20 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
       } else {
       auto found=native_metal_frame_->images.find(resource->generation);
       if(found!=native_metal_frame_->images.end()&&!found->second.resource.expired()) {
+        count(light::MetalImageHits);
         native_metal_frame_->images.Touch(found);
         packet.fetch.image=found->second.owner;metadata=found->second.description;found->second.used=next_native_metal_sequence_;
       } else {
+        count(light::MetalImageMisses);
+        const uint64_t miss_begin=capture?light::Tick():0;
+        const auto record_miss=MakeScopeExit([&]{
+          if(capture){
+            const uint64_t elapsed=light::Tick()-miss_begin;
+            auto& values=capture->sample.value;
+            values[light::MetalImageMissTicks]+=elapsed;
+            values[light::MetalMaxImageMissTicks]=std::max(values[light::MetalMaxImageMissTicks],elapsed);
+          }
+        });
         VkFormat format=ConvertTextureFormat(resource->info.format);
         if(format==VK_FORMAT_UNDEFINED||format==VK_FORMAT_D24_UNORM_S8_UINT||format==VK_FORMAT_D32_SFLOAT_S8_UINT)
           return reject("Metal static texture format unavailable");
@@ -90,7 +107,18 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
           theft4::astc::Input input{bc_format,resource->content_hash,resource->info.width+1,resource->info.height+1,payload,input_mips};
           const char* root=std::getenv("THEFT4_ASTC_PREPARATION_ROOT");
           theft4::astc::BackendPolicy policy{caps.bc_textures,astc,caps.astc_textures,true,root?std::filesystem::path(root):std::filesystem::path()};
-          if(!theft4::astc::PrepareForBackend(input,policy,prepared,&error))return false;
+          const uint64_t astc_begin=capture?light::Tick():0;
+          const bool prepared_ok=theft4::astc::PrepareForBackend(input,policy,prepared,&error);
+          if(capture){
+            capture->sample.value[light::MetalAstcTicks]+=light::Tick()-astc_begin;
+            count(light::MetalAstcCalls);
+            if(prepared_ok){
+              if(prepared.converted.runtime_cache_hit)count(light::MetalAstcRuntimeHits);
+              else if(prepared.outcome==theft4::astc::PreparationOutcome::AstcCacheHit)count(light::MetalAstcDiskHits);
+              if(prepared.outcome==theft4::astc::PreparationOutcome::AstcEncoded)count(light::MetalAstcEncoded);
+            }
+          }
+          if(!prepared_ok)return false;
           if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc) {
             format=prepared.storage==theft4::astc::PayloadStorage::Astc4x4?VK_FORMAT_ASTC_4x4_UNORM_BLOCK:VK_FORMAT_R8G8B8A8_UNORM;
             payload=prepared.converted.payload;mips.clear();
@@ -123,6 +151,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         auto& memo=native_metal_frame_->image_memo;
         if(!memo)memo=std::make_unique<NativeMetalImageMemo<r::Image>>();
         auto shared_image=memo->Find(resource->content_hash,*image,payload,conversion);
+        if(shared_image)count(light::MetalImageMemoHits);
         if(!shared_image) {
           auto bytes=std::make_shared<r::Bytes>();
           bytes->generation=++next_native_metal_allocation_;
@@ -143,7 +172,8 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         packet.fetch.image=std::move(shared_image);
       }
       }
-    }
+    } else count(light::MetalUnboundFetches);
+    const uint64_t sampler_begin=sample_sampler?light::Tick():0;
     // Borrow the original resource only during CPU font/material sampler policy;
     // the image cache itself does not keep retired guest snapshots alive.
     if(metadata)metadata->source=NativeResourceView<NativeTextureResource>(resource).Share();
@@ -154,14 +184,17 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
     if(!PrepareNativeSampler(fetch,metadata.get(),
         {caps.mirror_clamp_to_edge,true,float(caps.maximum_anisotropy)},linear,sampler_key,sampler_info)||
         !r::source::DecodeSampler(sampler_info,sampler,error))return reject("Metal effective sampler preparation failed");
-    if(auto i=native_metal_frame_->samplers.find(sampler);i!=native_metal_frame_->samplers.end())packet.fetch.sampler=i->second;
-    else {
+    if(auto i=native_metal_frame_->samplers.find(sampler);i!=native_metal_frame_->samplers.end()){
+      count(light::MetalSamplerHits);packet.fetch.sampler=i->second;
+    } else {
+      count(light::MetalSamplerMisses);
       if(native_metal_frame_->samplers.size()>=2048)native_metal_frame_->samplers.clear();
       packet.fetch.sampler=std::make_shared<const r::Sampler>(sampler);
       native_metal_frame_->samplers.emplace(sampler,packet.fetch.sampler);
     }
 
   output.produced=packet.produced;output.image=packet.fetch.image;output.sampler=packet.fetch.sampler;
+  if(sample_sampler)capture->sample.value[light::MetalSamplerTicks]+=light::Tick()-sampler_begin;
   error.clear();return true;
 }
 

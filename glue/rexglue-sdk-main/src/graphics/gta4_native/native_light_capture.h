@@ -33,7 +33,11 @@ extern "C" {
 // Fields257-260: per-frame covered-bank uploads, actual CPU bytes written,
 // covered allocation bytes reserved, and bounded replay fallbacks.
 // Fields261-263: cumulative snapshot pages/objects and currently retained page bytes.
-enum { REX_LIGHT_FIELDS = 264 };
+// P12 fields 264-286: Metal-only per-publication fetch counts and miss timings.
+// metal_fetch_valid bit 1 = fetch counters/miss spans; bit 2 = sampled draw and sampler spans.
+// ASTC prepare is contained in image miss time; sampler time is contained in draw fetch time.
+// All added durations are host ticks, not GPU times.
+enum { REX_LIGHT_FIELDS = 287 };
 typedef struct rex_light_sample { uint64_t value[REX_LIGHT_FIELDS]; } rex_light_sample;
 // Renderer-thread only; actual driver calls/publication, never pipeline hits.
 // Work outside a title frame is retained until the next recorded title frame.
