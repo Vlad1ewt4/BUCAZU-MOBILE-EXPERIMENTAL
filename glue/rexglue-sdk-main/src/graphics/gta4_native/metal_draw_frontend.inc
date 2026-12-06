@@ -174,10 +174,6 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
       }
     } else count(light::MetalUnboundFetches);
     const uint64_t sampler_begin=sample_sampler?light::Tick():0;
-    // Borrow the original resource only during CPU font/material sampler policy;
-    // the image cache itself does not keep retired guest snapshots alive.
-    if(metadata)metadata->source=NativeResourceView<NativeTextureResource>(resource).Share();
-    const auto unborrow=MakeScopeExit([&]{if(metadata)metadata->source.reset();});
     const auto format=metadata?metadata->format:VK_FORMAT_R8G8B8A8_UNORM;
     const bool linear=caps.float32_filtering||(format!=VK_FORMAT_R32_SFLOAT&&format!=VK_FORMAT_R32G32_SFLOAT&&format!=VK_FORMAT_R32G32B32A32_SFLOAT);
     // Only static, non-font resources: produced images and font policy keep
@@ -202,6 +198,11 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
     if(packet.fetch.sampler) {
       count(light::MetalSamplerHits);
     } else {
+      // The exact recipe hit does not consult metadata->source. Borrow the
+      // immutable guest resource only on the authoritative preparation path.
+      // Scope exit still releases it on success and on every rejection.
+      if(metadata)metadata->source=NativeResourceView<NativeTextureResource>(resource).Share();
+      const auto unborrow=MakeScopeExit([&]{if(metadata)metadata->source.reset();});
       NativeSamplerKey sampler_key;VkSamplerCreateInfo sampler_info;r::Sampler sampler;
       if(!PrepareNativeSampler(fetch,metadata.get(),
           {caps.mirror_clamp_to_edge,true,float(caps.maximum_anisotropy)},linear,sampler_key,sampler_info)||
@@ -217,7 +218,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
       if(memo_allowed)memo->Store(recipe,packet.fetch.sampler);
     }
 
-  output.produced=packet.produced;output.image=packet.fetch.image;output.sampler=packet.fetch.sampler;
+  output.produced=packet.produced;output.image=std::move(packet.fetch.image);output.sampler=std::move(packet.fetch.sampler);
   if(sample_sampler)capture->sample.value[light::MetalSamplerTicks]+=light::Tick()-sampler_begin;
   error.clear();return true;
 }
@@ -680,7 +681,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
   for(uint32_t slot=0;slot<kTextureStageCount;++slot)if(used&(1u<<slot)) {
     r::HostFetch fetch;if(!PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>(command.textures[slot]),
         command.texture_fetches[slot],frame_state,fetch,error))return false;
-    draw.fetches[slot].image=fetch.image;draw.fetches[slot].sampler=fetch.sampler;
+    draw.fetches[slot].image=std::move(fetch.image);draw.fetches[slot].sampler=std::move(fetch.sampler);
     result.produced.Set(slot,fetch.produced);
   }
   phase(timing.fetches);
