@@ -22,6 +22,7 @@
 #include <rex/runtime.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
+#include "function_lookup_cache.h"
 
 namespace rex::runtime {
 
@@ -53,7 +54,8 @@ PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
 }
 
 FunctionDispatcher::FunctionDispatcher(rex::memory::Memory* memory, ExportResolver* export_resolver)
-    : memory_(memory), export_resolver_(export_resolver) {}
+    : memory_(memory), export_resolver_(export_resolver),
+      lookup_epoch_(function_lookup::NewEpoch()) {}
 
 FunctionDispatcher::~FunctionDispatcher() = default;
 
@@ -239,6 +241,7 @@ uint32_t FunctionDispatcher::FindCallerModuleBase(uint32_t guest_address) {
 
 bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  function_lookup::Mutation change(lookup_epoch_);
   assert_true(!module_tables_.empty());
 
   if (!FindModuleByAddress(guest_address)) {
@@ -262,9 +265,16 @@ bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
 }
 
 ::PPCFunc* FunctionDispatcher::GetFunction(uint32_t guest_address) {
+  static thread_local function_lookup::Cache<::PPCFunc> cache;
+  const uint64_t epoch = lookup_epoch_.load(std::memory_order_acquire);
+  if (auto* func = cache.Find(guest_address, epoch)) return func;
+
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
   auto it = function_table_.find(guest_address);
   if (it != function_table_.end()) {
+    // A nested lookup during registration may see the table under its
+    // recursive lock, but must not publish that intermediate state.
+    cache.Remember(guest_address, lookup_epoch_.load(std::memory_order_relaxed), it->second);
     return it->second;
   }
   return nullptr;
@@ -307,6 +317,7 @@ uint32_t FunctionDispatcher::AllocateThunk(::PPCFunc* func, uint32_t caller_addr
 void FunctionDispatcher::RegisterModule(const std::string& module_id, uint32_t code_base,
                                         RegisterFn register_func) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  function_lookup::Mutation change(lookup_epoch_);
   if (recording_) {
     REX_FATAL("RegisterModule called while already recording (re-entrancy)");
     return;
@@ -345,6 +356,7 @@ void FunctionDispatcher::RegisterModule(const std::string& module_id, uint32_t c
 std::optional<std::pair<uint32_t, uint32_t>> FunctionDispatcher::UnregisterModule(
     const std::string& module_id) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  function_lookup::Mutation change(lookup_epoch_);
   auto it = module_addresses_.find(module_id);
   if (it == module_addresses_.end()) {
     REXLOG_WARN("UnregisterModule: module '{}' not found", module_id);

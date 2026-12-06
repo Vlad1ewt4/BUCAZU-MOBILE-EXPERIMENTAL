@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -147,6 +149,8 @@ class FunctionDispatcher : public IModuleRegistrar {
 
   // Protects dispatcher metadata during module registration and callback dispatch.
   mutable std::recursive_mutex dispatch_mutex_;
+  // Zero during mutation; a globally unique nonzero token for a stable table.
+  std::atomic<uint64_t> lookup_epoch_{0};
 };
 
 }  // namespace rex::runtime
