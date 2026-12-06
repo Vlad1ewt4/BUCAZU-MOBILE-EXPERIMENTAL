@@ -8,6 +8,7 @@
 #include "native_incremental_owner_cache.h"
 #include "native_metal_cache_pressure.h"
 #include "native_metal_image_memo.h"
+#include "native_metal_sampler_memo.h"
 #include "native_parallel_index_copy.h"
 #include "native_metal_thermal_gate.h"
 #include "native_batch_payload_cache.h"

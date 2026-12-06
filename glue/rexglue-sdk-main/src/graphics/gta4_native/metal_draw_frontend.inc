@@ -180,17 +180,41 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
     const auto unborrow=MakeScopeExit([&]{if(metadata)metadata->source.reset();});
     const auto format=metadata?metadata->format:VK_FORMAT_R8G8B8A8_UNORM;
     const bool linear=caps.float32_filtering||(format!=VK_FORMAT_R32_SFLOAT&&format!=VK_FORMAT_R32G32_SFLOAT&&format!=VK_FORMAT_R32G32B32A32_SFLOAT);
-    NativeSamplerKey sampler_key;VkSamplerCreateInfo sampler_info;r::Sampler sampler;
-    if(!PrepareNativeSampler(fetch,metadata.get(),
-        {caps.mirror_clamp_to_edge,true,float(caps.maximum_anisotropy)},linear,sampler_key,sampler_info)||
-        !r::source::DecodeSampler(sampler_info,sampler,error))return reject("Metal effective sampler preparation failed");
-    if(auto i=native_metal_frame_->samplers.find(sampler);i!=native_metal_frame_->samplers.end()){
-      count(light::MetalSamplerHits);packet.fetch.sampler=i->second;
+    // Only static, non-font resources: produced images and font policy keep
+    // their original path. Pending policy traces must also execute normally.
+    auto& memo=native_metal_frame_->sampler_memo;
+    const bool memo_allowed=metadata&&resource&&!resource->gpu_produced&&
+        !resource->vector_font_replacement&&!texture_filtering_trace_pending_&&
+        !anisotropic_filtering_trace_pending_;
+    NativeMetalSamplerMemo<r::Sampler>::Key recipe{};
+    if(memo_allowed) {
+      // Keep the entire guest fetch descriptor plus every image/capability
+      // input to PrepareNativeSampler. Exact equality, never hash-only reuse.
+      recipe={fetch.dword_0,fetch.dword_1,fetch.dword_2,fetch.dword_3,
+          fetch.dword_4,fetch.dword_5,metadata->mip_levels,
+          uint32_t(metadata->aspect==VK_IMAGE_ASPECT_COLOR_BIT)|
+          (uint32_t(metadata->is_reflection)<<1)|(uint32_t(linear)<<2)|
+          (uint32_t(caps.mirror_clamp_to_edge)<<3),
+          std::bit_cast<uint32_t>(float(caps.maximum_anisotropy))};
+      if(!memo)memo=std::make_unique<NativeMetalSamplerMemo<r::Sampler>>();
+      packet.fetch.sampler=memo->Find(recipe);
+    }
+    if(packet.fetch.sampler) {
+      count(light::MetalSamplerHits);
     } else {
-      count(light::MetalSamplerMisses);
-      if(native_metal_frame_->samplers.size()>=2048)native_metal_frame_->samplers.clear();
-      packet.fetch.sampler=std::make_shared<const r::Sampler>(sampler);
-      native_metal_frame_->samplers.emplace(sampler,packet.fetch.sampler);
+      NativeSamplerKey sampler_key;VkSamplerCreateInfo sampler_info;r::Sampler sampler;
+      if(!PrepareNativeSampler(fetch,metadata.get(),
+          {caps.mirror_clamp_to_edge,true,float(caps.maximum_anisotropy)},linear,sampler_key,sampler_info)||
+          !r::source::DecodeSampler(sampler_info,sampler,error))return reject("Metal effective sampler preparation failed");
+      if(auto i=native_metal_frame_->samplers.find(sampler);i!=native_metal_frame_->samplers.end()){
+        count(light::MetalSamplerHits);packet.fetch.sampler=i->second;
+      } else {
+        count(light::MetalSamplerMisses);
+        if(native_metal_frame_->samplers.size()>=2048)native_metal_frame_->samplers.clear();
+        packet.fetch.sampler=std::make_shared<const r::Sampler>(sampler);
+        native_metal_frame_->samplers.emplace(sampler,packet.fetch.sampler);
+      }
+      if(memo_allowed)memo->Store(recipe,packet.fetch.sampler);
     }
 
   output.produced=packet.produced;output.image=packet.fetch.image;output.sampler=packet.fetch.sampler;

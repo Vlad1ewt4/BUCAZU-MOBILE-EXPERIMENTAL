@@ -89,6 +89,7 @@ struct Gta4NativeGraphicsSystem::NativeMetalFrameState {
   // exact recipes, new layouts retain the legacy conversion path.
   std::map<NativeMetalVertexConversionPlan,std::shared_ptr<const NativeMetalVertexConversion>> vertex_conversions;
   std::map<theft4::render::Sampler,std::shared_ptr<const theft4::render::Sampler>> samplers;
+  std::unique_ptr<NativeMetalSamplerMemo<theft4::render::Sampler>> sampler_memo;
   uint64_t pipeline_hits=0,pipeline_misses=0;
   struct DrawTiming {uint64_t pipeline=0,constants=0,vertices=0,indices=0,fetches=0,validate=0;};
   DrawTiming draw_timing;
@@ -147,6 +148,7 @@ void Gta4NativeGraphicsSystem::ResetNativeMetalFrontend(bool clear_registrations
     native_metal_frame_->shared_constants.Clear();native_metal_frame_->constant_arena.reset();
     native_metal_frame_->vertex_conversions.clear();
     native_metal_frame_->pipelines.clear();native_metal_frame_->samplers.clear();
+    native_metal_frame_->sampler_memo.reset();
     native_metal_frame_->projected_constants.reset();
     native_metal_frame_->virtual_journal.FinishBatch();
     native_metal_frame_->continuity.EndGuestFrame();
@@ -248,6 +250,9 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     native_metal_frame_->resource_admission=std::make_unique<r::DrawResourceValidationCache>();
   native_metal_frame_->resource_admission->Clear();
   native_metal_frame_->constant_packets.Reset();
+  // Filtering is captured at the guest frame boundary. Never reuse recipes
+  // across batches, device resets or policy changes.
+  if(native_metal_frame_->sampler_memo)native_metal_frame_->sampler_memo->Clear();
   if(!native_metal_frame_->draw_arena)native_metal_frame_->draw_arena=std::make_unique<NativeSharedFrameArena<r::Capture>>(32*1024*1024,!theft4_retail_mode());
   native_metal_frame_->draw_arena->BeginBatch([](r::Capture& capture){
     // Retain attribute capacity but release all immutable resource owners.
@@ -1270,6 +1275,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   next.pipelines=std::move(native_metal_frame_->pipelines);
   next.vertex_conversions=std::move(native_metal_frame_->vertex_conversions);
   next.samplers=std::move(native_metal_frame_->samplers);
+  next.sampler_memo=std::move(native_metal_frame_->sampler_memo);
   next.pipeline_hits=native_metal_frame_->pipeline_hits;next.pipeline_misses=native_metal_frame_->pipeline_misses;
   next.projected_constants=std::move(native_metal_frame_->projected_constants);
   next.resource_admission=std::move(native_metal_frame_->resource_admission);
