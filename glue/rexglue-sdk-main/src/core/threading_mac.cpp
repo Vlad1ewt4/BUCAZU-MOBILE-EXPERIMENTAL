@@ -275,11 +275,17 @@ class PosixConditionBase {
     if (RuntimeWaitFixesEnabled()) {
       const auto deadline = Deadline(timeout);
       std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
-      while (!lock.try_lock()) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return WaitResult::kTimeout;
-        std::this_thread::sleep_until(
-            std::min(deadline, now + std::chrono::microseconds(50)));
+      // An infinite wait has no deadline to preserve. Let the host mutex
+      // park the thread rather than repeatedly waking it to try the lock.
+      if (deadline == std::chrono::steady_clock::time_point::max()) {
+        lock.lock();
+      } else {
+        while (!lock.try_lock()) {
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) return WaitResult::kTimeout;
+          std::this_thread::sleep_until(
+              std::min(deadline, now + std::chrono::microseconds(50)));
+        }
       }
       const auto predicate = [this] { return signaled(); };
       bool ready;
@@ -325,7 +331,7 @@ class PosixConditionBase {
     }
   }
 
-  static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
+  static std::pair<WaitResult, size_t> WaitMultiple(const std::vector<PosixConditionBase*>& handles,
                                                     bool wait_all,
                                                     std::chrono::milliseconds timeout) {
     if (RuntimeWaitFixesEnabled()) {
@@ -1318,7 +1324,7 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
     conditions.push_back(&handle->condition());
   }
   if (!is_alertable) {
-    return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
+    return PosixConditionBase::WaitMultiple(conditions, wait_all, timeout);
   }
 
   ScopedAlertableState alertable_state_guard(true);
@@ -1329,11 +1335,11 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
     }
     if (HasAlertableTimeoutElapsed(deadline)) {
       return RuntimeWaitFixesEnabled()
-          ? PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
+          ? PosixConditionBase::WaitMultiple(conditions,
                                             wait_all, std::chrono::milliseconds::zero())
           : std::make_pair(WaitResult::kTimeout, size_t(0));
     }
-    auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
+    auto result = PosixConditionBase::WaitMultiple(conditions,
                                                    wait_all, ComputeAlertableWaitTimeout(deadline));
     if (result.first != WaitResult::kTimeout) {
       return result;
