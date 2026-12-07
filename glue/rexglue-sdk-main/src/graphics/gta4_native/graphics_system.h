@@ -43,6 +43,7 @@
 #include "native_geometry_retirement.h"
 #include "native_immutable_bindings.h"
 #include "native_preparation_task.h"
+#include "native_p37_queue_signals.h"
 #include "native_constant_projection.h"
 #include "native_masked_constants.h"
 #include "native_snapshot_pages.h"
@@ -1955,7 +1956,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::unique_ptr<ui::Presenter> presenter_;
 
   std::mutex render_mutex_;
-  std::condition_variable render_condition_;
+  NativeP37QueueSignals render_condition_;
   std::pmr::synchronized_pool_resource snapshot_pool_;
   NativeSnapshotPages<NativePipelineState, 64> pipeline_snapshot_pages_;
 #ifdef THEFT4_LAB_BUILD

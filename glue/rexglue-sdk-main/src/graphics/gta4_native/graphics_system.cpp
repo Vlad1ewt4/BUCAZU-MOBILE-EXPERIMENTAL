@@ -4536,7 +4536,7 @@ X_STATUS Gta4NativeGraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* fu
     }
     StartRenderWorker();
     std::unique_lock lock(render_mutex_);
-    render_condition_.wait(lock, [this] {
+    render_condition_.Lifecycle().wait(lock, [this] {
       return native_metal_worker_open_complete_ || !render_worker_running_.load();
     });
     const bool opened = native_metal_worker_open_succeeded_;
@@ -4739,7 +4739,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       producer_waiting_ = !can_submit();
       uint32_t timeouts = 0;
       while (!can_submit()) {
-        if (render_condition_.wait_for(lock, std::chrono::milliseconds(500)) ==
+        if (render_condition_.Producer().wait_for(lock, std::chrono::milliseconds(500)) ==
             std::cv_status::timeout && (++timeouts == 1 || !(timeouts % 8))) {
           REXLOG_WARN("gta4-native-transport: compact producer-stall queue-depth={} queued-presents={} timeouts={}",
                       render_queue_.size(), queued_title_presents_, timeouts);
@@ -4788,7 +4788,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       }
       producer_binding_cache_.RememberQueued(title_command, title_command_size);
     }
-    if (notify_worker) render_condition_.notify_one();
+    if (notify_worker) render_condition_.NotifyWorker();
     return true;
   }
   const uint64_t allocation_begin = profile_transport ? profile::CpuTick() : 0;
@@ -4848,7 +4848,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       const auto wait_started = std::chrono::steady_clock::now();
       uint32_t timeout_count = 0;
       while (!producer_can_submit()) {
-        if (render_condition_.wait_for(lock, std::chrono::milliseconds(500)) ==
+        if (render_condition_.Producer().wait_for(lock, std::chrono::milliseconds(500)) ==
             std::cv_status::timeout) {
           ++timeout_count;
           if (timeout_count == 1 || !(timeout_count % 8)) {
@@ -4939,7 +4939,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
 #endif
     }
   }
-  if (wake_worker) render_condition_.notify_one();
+  if (wake_worker) render_condition_.NotifyWorker();
   return true;
 }
 
@@ -5037,7 +5037,7 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
         - (NativeCommandStreamEnabled() ? NativeStatePacket::kCapacity : 0)
 #endif
         || queued_title_presents_ >= cpu_present_admission_limit_;
-    render_condition_.wait(lock, [this]() {
+    render_condition_.Producer().wait(lock, [this]() {
       return !render_worker_running_ ||
              (render_queue_.size() + 1
 #ifdef THEFT4_LAB_BUILD
@@ -5064,7 +5064,7 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
     QueueTextureProtection(native_command, true);
     render_queue_.push_back(std::move(queued_command));
   }
-  render_condition_.notify_one();
+  render_condition_.NotifyWorker();
 
 #ifdef THEFT4_LAB_BUILD
   producer_owner_page_.reset();
@@ -7098,9 +7098,9 @@ bool Gta4NativeGraphicsSystem::SetHostActive(bool active) {
   if (host_active_.exchange(active, std::memory_order_acq_rel) != active) {
     host_activity_epoch_.fetch_add(1, std::memory_order_relaxed);
   }
-  render_condition_.notify_all();
+  render_condition_.NotifyAll();
   if (active || !render_worker_running_.load(std::memory_order_relaxed)) return true;
-  const bool acknowledged = render_condition_.wait_for(lock, std::chrono::milliseconds(750), [this] {
+  const bool acknowledged = render_condition_.Lifecycle().wait_for(lock, std::chrono::milliseconds(750), [this] {
     return host_pause_acknowledged_ || !render_worker_running_.load(std::memory_order_relaxed);
   });
   return acknowledged && host_pause_drain_succeeded_;
@@ -7136,8 +7136,8 @@ void Gta4NativeGraphicsSystem::WaitForHostActivity() {
   REXLOG_INFO("gta4-host-pause: epoch={} pause={} drain-ticks={} result={} retained-commands={}",
       host_activity_epoch_.load(std::memory_order_relaxed), host_pause_count_, duration,
       int32_t(result), current_frame_.size());
-  render_condition_.notify_all();
-  render_condition_.wait(lock, [this] {
+  render_condition_.NotifyAll();
+  render_condition_.Lifecycle().wait(lock, [this] {
     return host_active_.load(std::memory_order_acquire) ||
            !render_worker_running_.load(std::memory_order_relaxed);
   });
@@ -7223,7 +7223,11 @@ void Gta4NativeGraphicsSystem::StartRenderWorker() {
     pthread_attr_destroy(&attributes);
   }
   if (create_result != 0) {
-    render_worker_running_.store(false, std::memory_order_release);
+    {
+      std::lock_guard lock(render_mutex_);
+      render_worker_running_.store(false, std::memory_order_release);
+    }
+    render_condition_.NotifyAll();
     REXLOG_ERROR("gta4-native: failed to create render worker (pthread error {})",
                  create_result);
     return;
@@ -7294,13 +7298,13 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
       native_metal_worker_open_complete_ = true;
       native_metal_worker_open_succeeded_ = opened;
     }
-    render_condition_.notify_all();
+    render_condition_.NotifyAll();
     if (!opened) {
       REXLOG_ERROR("gta4-metal: worker open failed: {}", error);
       // SetupGuestGpu observes failure and joins this worker through Shutdown.
       // No guest command can run against an unopened GPU backend.
       std::unique_lock lock(render_mutex_);
-      render_condition_.wait(lock, [this] { return !render_worker_running_.load(); });
+      render_condition_.Lifecycle().wait(lock, [this] { return !render_worker_running_.load(); });
       lock.unlock();
       frame_backend_->Close();
       return;
@@ -7405,7 +7409,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
       worker_mutex_ticks = profile_transport ? lock_acquired - idle_begin : 0;
       worker_waited = profile_transport && render_worker_running_ && render_queue_.empty();
 #endif
-      render_condition_.wait(
+      render_condition_.Worker().wait(
           lock, [this]() { return !render_worker_running_ || !render_queue_.empty() ||
               !host_active_.load(std::memory_order_acquire); });
       if (render_worker_running_ && !host_active_.load(std::memory_order_acquire)) continue;
@@ -7466,6 +7470,13 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
       }
 #endif
     }
+    // Queue space is now visible under render_mutex_. The queue's retained
+    // texture references still protect the staged commands while the worker
+    // builds its private protection snapshot. Wake the producer immediately.
+    if (wake_producer && render_condition_.split()) {
+      render_condition_.NotifyProducer();
+      wake_producer = false;
+    }
 #ifdef THEFT4_LAB_BUILD
     if (worker_refilled_batch) {
       const uint64_t protection_begin = profile_transport ? profile::CpuTick() : 0;
@@ -7492,7 +7503,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
 #endif
 #ifdef THEFT4_LAB_BUILD
     if (auto* packet = worker_batch_.front().State()) {
-      if (wake_producer) render_condition_.notify_all();
+      if (wake_producer) render_condition_.NotifyProducer();
       // One dispatch/assembly scope per packet; per-entry transport records and
       // sequences remain separate, so command counts and dwell stay logical.
       const bool measured_packet = profile_transport || packet->HasMeasuredEntries();
@@ -7569,7 +7580,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
       SetNativeWorkerDiagnosticPhase(NativeWorkerDiagnosticPhase::kIdle,
                                      CommandType(UINT32_MAX), 0);
     });
-    if (wake_producer) render_condition_.notify_all();
+    if (wake_producer) render_condition_.NotifyProducer();
     const uint64_t dequeued = (profile_transport || command.profile_transport.enqueued) ? profile::CpuTick() : 0;
     if(profile_transport || command.profile_transport.enqueued) {
       transport.Observe(command.profile_transport, dequeued, queued_after_pop+1,
@@ -8007,7 +8018,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
           std::lock_guard lock(render_mutex_);
           if (queued_title_presents_) --queued_title_presents_;
         }
-        render_condition_.notify_all();
+        render_condition_.NotifyProducer();
         semantic_light_setup_lineage_.OnBoundary(NativeLightingBatchBoundary::kGuestPresent);
         modern_shader_frame_.EndGuestFrame();
         if (!published) {
@@ -20239,13 +20250,13 @@ bool Gta4NativeGraphicsSystem::FlushPendingState() {
         (render_queue_.size()+count <= kMaximumQueuedCommands-NativeStatePacket::kCapacity &&
          queued_title_presents_ < cpu_present_admission_limit_); };
     producer_waiting_=!can_submit();
-    render_condition_.wait(lock,can_submit);
+    render_condition_.Producer().wait(lock,can_submit);
     producer_waiting_=false;
     if (!render_worker_running_) { producer_pending_state_.reset(); producer_binding_cache_.Reset(); return false; }
     notify=render_queue_.empty();
     PushPendingStateLocked();
   }
-  if (notify) render_condition_.notify_one();
+  if (notify) render_condition_.NotifyWorker();
   return true;
 }
 #endif
@@ -38046,8 +38057,15 @@ void Gta4NativeGraphicsSystem::Shutdown() {
 #if REX_PLATFORM_IOS
   theft4_native_unregister_renderer(this);
 #endif
-  if (render_worker_running_.exchange(false)) {
-    render_condition_.notify_all();
+  bool was_running;
+  {
+    // Publish the stop predicate under the wait mutex, preventing a lost
+    // shutdown wake between predicate evaluation and entering a CV wait.
+    std::lock_guard lock(render_mutex_);
+    was_running=render_worker_running_.exchange(false);
+  }
+  if (was_running) {
+    render_condition_.NotifyAll();
 #if defined(__APPLE__) && defined(__MACH__)
     if (render_worker_joinable_) {
       pthread_join(render_worker_, nullptr);
