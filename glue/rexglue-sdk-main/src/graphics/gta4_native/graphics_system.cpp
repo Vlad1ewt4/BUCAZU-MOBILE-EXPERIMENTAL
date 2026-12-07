@@ -10,6 +10,10 @@
 #include "native_metal_image_memo.h"
 #include "native_metal_sampler_memo.h"
 #include "native_parallel_index_copy.h"
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <dispatch/dispatch.h>
+#include "native_p35_vertex_ranges.h"
+#endif
 #include "native_metal_thermal_gate.h"
 #include "native_batch_payload_cache.h"
 #include "native_transactional_map.h"
@@ -22942,8 +22946,42 @@ Gta4NativeGraphicsSystem::PrepareConvertedVertexPayload(
     candidate.last_used_frame = active_texture_frame_;
     candidate.payload.resize(resource->payload.size());
     if(metal_conversion) {
-      conversions=ConvertNativeMetalVertexPayload(candidate.payload.data(),resource->payload.data(),
-          resource->payload.size(),metal_conversion->plan,conversion_offset);
+      bool p35_converted=false;
+#if defined(THEFT4_DIRECT_METAL_BACKEND) && defined(__APPLE__) && defined(__aarch64__) && TARGET_OS_IPHONE
+      static const bool p35_enabled=[] {
+        const char* v=std::getenv("THEFT4_P35_PARALLEL_VERTICES");
+        return !v||std::strcmp(v,"0")!=0;
+      }();
+      static thread_local uint64_t p35_frame=UINT64_MAX;
+      static thread_local unsigned p35_launches=0;
+      if(p35_frame!=active_texture_frame_) {
+        p35_frame=active_texture_frame_;p35_launches=0;
+      }
+      if(frame_backend_&&p35_enabled&&p35_launches<2&&
+          !constant_preparation_task_.pending()&&
+          !g_native_memory_profile_deep_active.load(std::memory_order_acquire)&&
+          !rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
+        const size_t split=p35::Split(metal_conversion->plan,resource->payload.size(),conversion_offset);
+        if(split&&NativeOptionalMetalWorkAllowed()) {
+          ++p35_launches;
+          // Only the renderer owns the conversion cache and publishes the result.
+          // Both lanes read immutable bytes, write disjoint record ranges and
+          // join synchronously before the candidate can be moved or published.
+          p35::Job job{candidate.payload.data(),resource->payload.data(),
+                       resource->payload.size(),split,metal_conversion->plan,conversion_offset};
+          dispatch_apply_f(2,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),
+              &job,[](void* context,size_t lane){static_cast<p35::Job*>(context)->Run(lane);});
+          conversions=job.Result();p35_converted=true;
+          static std::atomic<uint64_t> p35_jobs{0};
+          const uint64_t jobs=p35_jobs.fetch_add(1,std::memory_order_relaxed)+1;
+          if(jobs==1||jobs%120==0)
+            REXLOG_INFO("gta4-metal-p35: jobs={} bytes={} split={}",jobs,resource->payload.size(),split);
+        }
+      }
+#endif
+      if(!p35_converted)
+        conversions=ConvertNativeMetalVertexPayload(candidate.payload.data(),resource->payload.data(),
+            resource->payload.size(),metal_conversion->plan,conversion_offset);
     } else {
       conversions = ConvertGuestVertexPayload(
           candidate.payload.data(), resource->payload.data(), resource->payload.size(), declaration,
