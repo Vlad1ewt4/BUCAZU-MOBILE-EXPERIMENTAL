@@ -13,6 +13,8 @@ struct FrameTiming {
   uint64_t binding_storage_reuses=0,binding_storage_fresh=0,avoided_clear_passes=0;
   EncoderStats encoder;
   PipelineCompilationStats compilation;
+  // P23: subintervals of existing coarse CPU timings; do not sum twice.
+  double retirement_ms=0,begin_frame_ms=0,commit_ms=0,finalize_ms=0;
 };
 struct FrameResourceStats {
   size_t surface_creates=0,view_creates=0,retired=0,allocated_bytes=0;
@@ -41,12 +43,15 @@ class FrameAdapter {
   id<MTLTexture> SampledTexture(const render::FramePlan&,const render::SampledSurfaceView&,std::string& error);
   size_t RetireResources(bool bounded=false);
   FrameTiming LastTiming() const;
+  // Render-worker-owned flag; no synchronization or per-draw clock reads.
+  void SetSubmitProbeEnabled(bool enabled) noexcept { probe_enabled_=enabled; }
   FrameResourceStats Stats() const;
   ResourceCacheStats ImmutableStats() const;
   size_t PipelineCount() const;
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  bool probe_enabled_=false;
   template<bool Diagnostics> Receipt SubmitFrameImpl(const std::shared_ptr<const render::FramePlan>&,
                       render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
                       render::SurfaceContents* published,bool profile_gpu);

@@ -350,6 +350,7 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
                                  render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu) {
   using Clock=std::chrono::steady_clock;
   const auto clock_now=[] {if constexpr(Diagnostics)return Clock::now();else return Clock::time_point{};};
+  const auto probe_now=[&] { if constexpr(Diagnostics) return probe_enabled_?Clock::now():Clock::time_point{}; else return Clock::time_point{}; };
   const auto begin=clock_now();
   PipelineCompilationStats before_compilation{};
   ResourceCacheStats before_resources{};size_t before_pipelines=0,before_bindings_reused=0,before_bindings_fresh=0;
@@ -394,7 +395,9 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     }
   }
   profile_gpu=profile_gpu&&Diagnostics;
+  const auto retire_begin=probe_now();
   RetireResources(true);
+  const auto retire_end=probe_now();
   impl_->draws.BeginFrameUploadBatch(impl_->reuse_frame_uploads?impl_->uploads.Acquire():nullptr);
   render::SurfaceContents final;
   theft4::StorageCleanup admission_ranges{[&]{impl_->admission.Clear();}};
@@ -415,7 +418,9 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   // stream directly into it without a second, owning copy of every draw. Any
   // preparation/encoding failure destroys the uncommitted frame and publishes
   // no new contents. Encoded GPU resources remain retained by Metal.
+  const auto begin_frame_start=probe_now();
   auto frame=impl_->renderer.BeginFrame(error);if(!frame)return {};
+  const auto begin_frame_end=probe_now();
   frame.RetainUntilCompletion(impl_->draws.frame_upload_batch_);
   if(profile_gpu) {
     std::vector<size_t> mapping;size_t index=0,profile_index=0;
@@ -514,7 +519,9 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     return {};
   }
   if(drawable&&!frame.Present(drawable,error))return {};
+  const auto commit_start=probe_now();
   auto receipt=frame.Submit(error);if(!receipt)return {};
+  const auto commit_end=probe_now();
   for(const auto& surface:plan->surfaces)impl_->Forget(surface->key);
   impl_->contents.insert(final.begin(),final.end());
   if constexpr(Diagnostics) {
@@ -522,6 +529,10 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
   FrameTiming timing;timing.validation_ms=ms(begin,validated);timing.preparation_ms=ms(validated,prepared_at);
   timing.encoding_ms=ms(prepared_at,ended);timing.commands=plan->commands.size();timing.encoder=frame.Stats();timing.draws=timing.encoder.draws;
+  if(probe_enabled_) {
+    timing.retirement_ms=ms(retire_begin,retire_end);timing.begin_frame_ms=ms(begin_frame_start,begin_frame_end);
+    timing.commit_ms=ms(commit_start,commit_end);timing.finalize_ms=ms(commit_end,ended);
+  }
   timing.render_passes=render_passes;timing.image_copies=image_copies;
   timing.pipelines_created=PipelineCount()-before_pipelines;
   timing.buffers_created=after_resources.buffer_creates-before_resources.buffer_creates;

@@ -8,6 +8,7 @@
 #include <thread>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <map>
 #include <TargetConditionals.h>
 namespace theft4::metal {
@@ -46,6 +47,8 @@ class Backend final:public render::FrameBackend {
     const auto upload_budget=ImmutableUploadBudget(NSProcessInfo.processInfo.physicalMemory,caps_.bc_textures);
     adapter_=std::make_unique<FrameAdapter>(*renderer_,128,upload_budget);
     if(!theft4_retail_mode()) {
+      probe_session_=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
       detailed_gpu_=DetailedGpuProfilingEnabled();
       const char* mode=detailed_gpu_?"gta4-metal-profiling-mode: explicit per-pass counters":
           "gta4-metal-profiling-mode: coarse GPU timing; per-pass counters off";
@@ -96,9 +99,14 @@ class Backend final:public render::FrameBackend {
     const bool diagnostics=!theft4_retail_mode();
     const auto now=[&]{return diagnostics?Clock::now():Clock::time_point{};};
     const auto began=now();
+    // Sample one presentation group in 15, including non-present batches.
+    const bool sample=diagnostics&&presentations_%15==0;
+    const auto queue_before=pending_.size();
+    double receipt_wait_ms=0;
+    adapter_->SetSubmitProbeEnabled(sample);
     // Reap completed work and bound admission before acquiring a scarce drawable.
     while(!pending_.empty() && (pending_.front().receipt.Completed() || pending_.size()>=maximum_)) {
-      if(!FinishOldest(error))return false;
+      if(!FinishOldest(error,sample?&receipt_wait_ms:nullptr))return false;
     }
     const auto admitted=now();
     const bool profile_gpu=detailed_gpu_&&!theft4_retail_mode()&&present&&plan->commands.size()>=40&&
@@ -172,6 +180,23 @@ class Backend final:public render::FrameBackend {
       if(diagnostic_)diagnostic_(message);else std::fprintf(stderr,"%s\n",message);
     }
     const auto timing=diagnostics?adapter_->LastTiming():FrameTiming{};
+    const auto sequence=plan->sequence;
+    if(sample) {
+      auto& p=probe_;
+      ++p.batches;p.max_pending=std::max(p.max_pending,queue_before);
+      p.total+=submit_ms;p.admission+=std::chrono::duration<double,std::milli>(admitted-began).count();
+      p.wait+=receipt_wait_ms;p.drawable+=drawable_ms;p.validate+=timing.validation_ms;
+      p.prepare+=timing.preparation_ms;p.encode+=timing.encoding_ms;p.retire+=timing.retirement_ms;
+      p.begin_frame+=timing.begin_frame_ms;p.commit+=timing.commit_ms;p.finalize+=timing.finalize_ms;
+      if(present) {
+        char message[1024];std::snprintf(message,sizeof(message),
+          "gta4-metal-p23-cpu: session=%llu sequence=%llu batches=%zu max-pending=%zu submit-ms=%.3f admission-ms=%.3f receipt-wait-ms=%.3f drawable-ms=%.3f validate-ms=%.3f prepare-ms=%.3f encode-ms=%.3f retire-ms=%.3f begin-frame-ms=%.3f commit-ms=%.3f finalize-ms=%.3f",
+          (unsigned long long)probe_session_,(unsigned long long)sequence,p.batches,p.max_pending,p.total,p.admission,p.wait,p.drawable,
+          p.validate,p.prepare,p.encode,p.retire,p.begin_frame,p.commit,p.finalize);
+        if(diagnostic_)diagnostic_(message);else std::fprintf(stderr,"%s\n",message);
+        p={};
+      }
+    }
     if(diagnostics) {
       const auto& c=timing.compilation;
       if(c.library_ms+c.function_ms+c.archive_ms+c.pipeline_ms>=4) {
@@ -188,7 +213,7 @@ class Backend final:public render::FrameBackend {
     // explicitly profiled submission needs the full plan for pass attribution.
     auto surfaces=plan->surfaces;
     pending_.push_back({std::move(receipt),profile_gpu?std::move(plan):nullptr,std::move(surfaces),
-                       present,timing.render_passes,timing.image_copies});
+                       present,timing.render_passes,timing.image_copies,sequence,sample});
     error.clear();return true;
   }
   bool Drain(std::string& error) override {
@@ -243,6 +268,12 @@ class Backend final:public render::FrameBackend {
     std::shared_ptr<const render::FramePlan> owner;
     std::vector<std::shared_ptr<const render::Surface>> surfaces;
     bool present=false;uint64_t render_passes=0,image_copies=0;
+    uint64_t sequence=0;bool sampled=false;
+  };
+  struct SubmitProbe {
+    size_t batches=0,max_pending=0;
+    double total=0,admission=0,wait=0,drawable=0,validate=0,prepare=0,encode=0;
+    double retire=0,begin_frame=0,commit=0,finalize=0;
   };
   bool Worker(std::string& error) const {
     if(!renderer_ || !adapter_){error="Metal worker is not open";return false;}
@@ -252,9 +283,12 @@ class Backend final:public render::FrameBackend {
   bool Healthy(std::string& error) const {
     if(!failure_.empty()){error=failure_;return false;}error.clear();return true;
   }
-  bool FinishOldest(std::string& error) {
+  bool FinishOldest(std::string& error,double* wait_ms=nullptr) {
     auto submitted=std::move(pending_.front());pending_.pop_front();
+    using Clock=std::chrono::steady_clock;
+    const auto wait_begin=wait_ms?Clock::now():Clock::time_point{};
     const bool okay=submitted.receipt.Wait(error);
+    if(wait_ms)*wait_ms+=std::chrono::duration<double,std::milli>(Clock::now()-wait_begin).count();
     if(okay&&!theft4_retail_mode()) {
       if(submitted.present&&gpu_sample_count_%60==0) {
         char context[256];std::snprintf(context,sizeof(context),"gta4-metal-device-context: thermal-state=%ld low-power=%d",
@@ -263,7 +297,20 @@ class Backend final:public render::FrameBackend {
       }
       last_gpu_ms_=submitted.receipt.GpuMilliseconds();
       frame_gpu_work_ms_+=last_gpu_ms_;
-      if(submitted.present){gpu_samples_[gpu_sample_count_++%gpu_samples_.size()]=frame_gpu_work_ms_;frame_gpu_work_ms_=0;}
+      if(submitted.sampled) {
+        ++probe_gpu_batches_;
+        if(std::isfinite(last_gpu_ms_)&&last_gpu_ms_>0)probe_gpu_ms_+=last_gpu_ms_;else ++probe_gpu_invalid_;
+      }
+      if(submitted.present) {
+        if(submitted.sampled) {
+          char message[512];std::snprintf(message,sizeof(message),
+            "gta4-metal-p23-gpu: session=%llu sequence=%llu batches=%zu invalid=%zu gpu-work-ms=%.3f",
+            (unsigned long long)probe_session_,(unsigned long long)submitted.sequence,probe_gpu_batches_,probe_gpu_invalid_,probe_gpu_ms_);
+          if(diagnostic_)diagnostic_(message);else std::fprintf(stderr,"%s\n",message);
+        }
+        probe_gpu_batches_=probe_gpu_invalid_=0;probe_gpu_ms_=0;
+        gpu_samples_[gpu_sample_count_++%gpu_samples_.size()]=frame_gpu_work_ms_;frame_gpu_work_ms_=0;
+      }
       if(submitted.present&&gpu_sample_count_%gpu_samples_.size()==0) {
         auto sorted=gpu_samples_;std::sort(sorted.begin(),sorted.end());
         char message[512];std::snprintf(message,sizeof(message),
@@ -339,6 +386,8 @@ class Backend final:public render::FrameBackend {
   std::chrono::steady_clock::time_point last_slow_submission_{};
   std::array<double,60> gpu_samples_{};size_t gpu_sample_count_=0;
   double frame_gpu_work_ms_=0;
+  uint64_t probe_session_=0;
+  SubmitProbe probe_{};size_t probe_gpu_batches_=0,probe_gpu_invalid_=0;double probe_gpu_ms_=0;
   bool detailed_gpu_=false,profile_attempted_=false;uint64_t last_profile_presentation_=0;
   bool open_attempted_=false;
   std::thread::id worker_;
