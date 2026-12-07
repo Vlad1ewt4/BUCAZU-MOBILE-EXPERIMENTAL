@@ -1,4 +1,5 @@
 #include "theft4_ios_audio_output.h"
+#include "theft4_p33_audio_policy.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -54,6 +55,10 @@ struct theft4_ios_audio_output {
   uint64_t logged_rebuffer_events = 0;
   uint64_t logged_dropped_blocks = 0;
   std::mutex producer_mutex;
+  const bool p33_direct_ring = [] {
+    const char* setting = std::getenv("THEFT4_P33_DIRECT_RING");
+    return !setting || std::strcmp(setting, "0") != 0;
+  }();
 };
 
 namespace {
@@ -300,9 +305,12 @@ bool theft4_ios_audio_output_submit(theft4_ios_audio_output* output,
     return false;
   }
 
-  std::array<float, kGuestFramesPerBlock * kChannels> stereo{};
-  rex::audio::conversion::sequential_6_BE_to_interleaved_2_LE(
-      stereo.data(), guest_samples, guest_frame_count);
+  std::array<float, kGuestFramesPerBlock * kChannels> stereo;
+  const float* converted = stereo.data();
+  if (!output->p33_direct_ring) {
+    rex::audio::conversion::sequential_6_BE_to_interleaved_2_LE(
+        stereo.data(), guest_samples, guest_frame_count);
+  }
 
   std::lock_guard lock(output->producer_mutex);
   const uint64_t read = output->read_frame.load(std::memory_order_acquire);
@@ -311,10 +319,31 @@ bool theft4_ios_audio_output_submit(theft4_ios_audio_output* output,
     output->dropped_blocks.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  for (size_t frame = 0; frame < guest_frame_count; ++frame) {
-    const size_t destination = ((write + frame) % kRingFrames) * kChannels;
-    output->ring[destination] = stereo[frame * 2];
-    output->ring[destination + 1] = stereo[frame * 2 + 1];
+  if (output->p33_direct_ring) {
+    // Producer lock and the existing read/write release-acquire protocol
+    // protect this unpublished span. Never overwrite unread audio.
+    const size_t offset = write % kRingFrames;
+    const size_t first = theft4::audio::P33RingFirstSpan(offset, guest_frame_count, kRingFrames);
+    if (first == guest_frame_count) {
+      auto* destination = output->ring.data() + offset * kChannels;
+      rex::audio::conversion::sequential_6_BE_to_interleaved_2_LE(
+          destination, guest_samples, guest_frame_count);
+      converted = destination;
+    } else {
+      // Defensive wrap path: the normal 256-frame producer is block-aligned.
+      rex::audio::conversion::sequential_6_BE_to_interleaved_2_LE(
+          stereo.data(), guest_samples, guest_frame_count);
+      std::memcpy(output->ring.data() + offset * kChannels, stereo.data(),
+                  first * kChannels * sizeof(float));
+      std::memcpy(output->ring.data(), stereo.data() + first * kChannels,
+                  (guest_frame_count - first) * kChannels * sizeof(float));
+    }
+  } else {
+    for (size_t frame = 0; frame < guest_frame_count; ++frame) {
+      const size_t destination = ((write + frame) % kRingFrames) * kChannels;
+      output->ring[destination] = stereo[frame * 2];
+      output->ring[destination + 1] = stereo[frame * 2 + 1];
+    }
   }
   output->write_frame.store(write + guest_frame_count,
                             std::memory_order_release);
@@ -334,7 +363,8 @@ bool theft4_ios_audio_output_submit(theft4_ios_audio_output* output,
   if (submitted <= 4 || submitted % 1024 == 0 ||
       counters_changed) {
     float peak = 0.0f;
-    for (float sample : stereo) peak = std::max(peak, std::abs(sample));
+    for (size_t i = 0; i < guest_frame_count * kChannels; ++i)
+      peak = std::max(peak, std::abs(converted[i]));
     REXLOG_INFO(
         "[Theft4Audio] blocks={} peak={:.6f} queued_frames={} "
         "requested={} underrun_frames={} rebuffers={} dropped={} "

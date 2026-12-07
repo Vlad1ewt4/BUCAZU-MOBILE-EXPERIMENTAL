@@ -3,6 +3,7 @@
 #include <arm_neon.h>
 #include <cstddef>
 #include <cstdint>
+#include "theft4_p33_audio_policy.h"
 
 namespace theft4::audio {
 
@@ -14,18 +15,38 @@ inline void StoreBigEndianFloat4(uint8_t* destination, float32x4_t value) {
   vst1q_u8(destination, vrev32q_u8(vreinterpretq_u8_f32(value)));
 }
 
+// P33: the positive-zero step case can avoid all 64 gain updates. The
+// conservative bit test excludes FP edge cases which could change additions.
+inline bool P33ConstantGainEligible(float32x4_t gain, float32x4_t step) {
+  if (vmaxvq_u32(vreinterpretq_u32_f32(step)) != 0) return false;
+  const auto bits = vreinterpretq_u32_f32(gain);
+  return P33GainLaneEligible(vgetq_lane_u32(bits,0)) &&
+         P33GainLaneEligible(vgetq_lane_u32(bits,1)) &&
+         P33GainLaneEligible(vgetq_lane_u32(bits,2)) &&
+         P33GainLaneEligible(vgetq_lane_u32(bits,3));
+}
+
 // Aligned, non-overlapping buffers (or exact in-place operation), 256 floats.
 // Match sub_82199BC8's four independent accumulators, not a sequential ramp:
 // repeated +step and repeated +(4*step) are NOT bit-equivalent in float32.
 inline void MixGainRamp(uint8_t* destination, const uint8_t* source,
-                        const uint8_t* initial_gain, const uint8_t* gain_step) {
+                        const uint8_t* initial_gain, const uint8_t* gain_step,
+                        bool constant_fast = false) {
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
   const auto step = LoadBigEndianFloat4(gain_step);
+  auto gain0 = LoadBigEndianFloat4(initial_gain);
+  if (constant_fast && P33ConstantGainEligible(gain0, step)) {
+    for (size_t offset = 0; offset < 1024; offset += 16) {
+      const auto out = vaddq_f32(vmulq_f32(LoadBigEndianFloat4(source + offset), gain0),
+                                 LoadBigEndianFloat4(destination + offset));
+      StoreBigEndianFloat4(destination + offset, out);
+    }
+    return;
+  }
   const auto step2 = vaddq_f32(step, step);
   const auto step3 = vaddq_f32(step2, step);
   const auto step4 = vaddq_f32(step2, step2);
-  auto gain0 = LoadBigEndianFloat4(initial_gain);
   auto gain1 = vaddq_f32(gain0, step);
   auto gain2 = vaddq_f32(gain0, step2);
   auto gain3 = vaddq_f32(gain0, step3);

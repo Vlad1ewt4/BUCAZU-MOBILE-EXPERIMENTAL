@@ -22,6 +22,7 @@ constexpr size_t kMixBytes = 1024;
 constexpr size_t kVectorBytes = 16;
 
 std::atomic<uint32_t> g_mix_ramp_validation{0};
+std::atomic<uint32_t> g_p33_constant_validation{0};
 std::atomic<bool> g_nonzero_ramp_validated{false};
 std::atomic<bool> g_queue_backpressure_reported{false};
 std::atomic<bool> g_fence_backpressure_reported{false};
@@ -209,11 +210,40 @@ extern "C" void sub_82199BC8(PPCContext& ctx, uint8_t* base) {
     return;
   }
 
+  static const bool p33_enabled = [] {
+    const char* setting = std::getenv("THEFT4_P33_CONSTANT_GAIN");
+    return !setting || std::strcmp(setting, "0") != 0;
+  }();
+  // Independently validate the first eligible constant-gain block against the
+  // authoritative generated PPC function. No repeated copies after validation.
+  if (p33_enabled && g_p33_constant_validation.load(std::memory_order_acquire) == 0 &&
+      theft4::audio::P33ConstantGainEligible(
+          theft4::audio::LoadBigEndianFloat4(GuestAddress(base, initial_gain_address)),
+          theft4::audio::LoadBigEndianFloat4(GuestAddress(base, gain_step_address)))) {
+    uint32_t expected = 0;
+    if (g_p33_constant_validation.compare_exchange_strong(expected, 1,
+                                                          std::memory_order_acq_rel)) {
+      alignas(16) std::array<uint8_t, kMixBytes> expected_output, source_copy;
+      alignas(16) std::array<uint8_t, kVectorBytes> gain_copy, step_copy;
+      std::memcpy(expected_output.data(), GuestAddress(base, destination_address), kMixBytes);
+      std::memcpy(source_copy.data(), GuestAddress(base, source_address), kMixBytes);
+      std::memcpy(gain_copy.data(), GuestAddress(base, initial_gain_address), kVectorBytes);
+      std::memcpy(step_copy.data(), GuestAddress(base, gain_step_address), kVectorBytes);
+      __imp__sub_82199BC8(ctx, base);
+      MixGainRamp(expected_output.data(), source_copy.data(), gain_copy.data(), step_copy.data(), true);
+      const bool same = std::memcmp(expected_output.data(),
+                                     GuestAddress(base, destination_address), kMixBytes) == 0;
+      g_p33_constant_validation.store(same ? 2U : 3U, std::memory_order_release);
+      REXLOG_INFO("gta4-audio-p33: constant-gain-byte-validation={} fallback={}", same, !same);
+      return;
+    }
+  }
   ctx.fpscr.enableFlushMode();
   MixGainRamp(GuestAddress(base, destination_address),
               GuestAddress(base, source_address),
               GuestAddress(base, initial_gain_address),
-              GuestAddress(base, gain_step_address));
+              GuestAddress(base, gain_step_address),
+              p33_enabled && g_p33_constant_validation.load(std::memory_order_acquire) == 2U);
 }
 
 // Finite DSP stages, preserving the generated implementations and guest state.
