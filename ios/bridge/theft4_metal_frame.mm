@@ -2,6 +2,7 @@
 #include "theft4_metal_frame.h"
 #include "theft4_metal_host_shaders.h"
 #include "theft4_p31_thermal_policy.h"
+#include "theft4_p38_depth_view.h"
 #include <algorithm>
 #include <chrono>
 #include <bit>
@@ -70,6 +71,10 @@ struct FrameAdapter::Impl {
   std::map<render::SurfaceKey,Entry> surfaces;
   render::SurfaceContents contents;
   render::FrameValidationScratch admission;
+  const bool p38_depth_view_fastpath=[] {
+    const char* v=std::getenv("THEFT4_P38_DEPTH_VIEW_FASTPATH");
+    return !v||std::strcmp(v,"0")!=0;
+  }();
   const bool p29_parallel_validation=[] {
     const auto* v=std::getenv("THEFT4_P29_PARALLEL_VALIDATION");
     return !v||std::strcmp(v,"0")!=0;
@@ -216,6 +221,21 @@ struct FrameAdapter::Impl {
        entry.descriptor.levels==1&&entry.descriptor.layers==1&&
        view.level==0&&view.levels==1&&view.slice==0&&view.slices==1&&
        view.swizzle==identity&&format==entry.texture.pixelFormat)
+      return entry.texture;
+    // P38: a plain, single-subresource 2D depth map needs no Metal texture
+    // view when its native format and sampling contract are unchanged. This
+    // is the common shadow-map path; stencil, arrays, mips, swizzles, MSAA and
+    // format reinterpretations deliberately keep the original view creation.
+    if(P38CanReuseDepthTexture({
+        p38_depth_view_fastpath,
+        view.aspect==render::Aspect::Depth,
+        view.kind==render::ImageKind::Texture2D,
+        entry.descriptor.kind==render::ImageKind::Texture2D,
+        entry.descriptor.format==render::Format::Depth32Float&&format==MTLPixelFormatDepth32Float,
+        view.swizzle==identity,
+        format==entry.texture.pixelFormat,
+        entry.descriptor.samples,entry.descriptor.levels,entry.descriptor.layers,
+        view.level,view.levels,view.slice,view.slices}))
       return entry.texture;
     id<MTLTexture> texture=nil;
     if(view.swizzle==identity) {
