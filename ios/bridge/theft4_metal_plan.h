@@ -4,6 +4,7 @@
 #include "theft4_metal_shader_store.h"
 #include "theft4_vector_storage_pool.h"
 #include "theft4_hot_memo.h"
+#include "theft4_p36_fetch_key.h"
 #include <map>
 #include <nlohmann/json_fwd.hpp>
 #include <unordered_map>
@@ -44,6 +45,7 @@ class PlanAdapter {
   static MTLPixelFormat PixelFormat(render::Format format);
   void BeginUploadBatch();
   void EndUploadBatch() {
+    p36_key_.Clear();p36_textures_.clear();p36_samplers_.clear();
     for(size_t i=0;i<buffer_view_count_;++i)buffer_views_[buffer_view_slots_[i]]={};
     buffer_view_count_=0;upload_batch_active_=false;
     for(size_t i=0;i<image_view_count_;++i)image_views_[image_view_slots_[i]]={};
@@ -139,6 +141,14 @@ class PlanAdapter {
   theft4::HotMemo<HotSampler,128,4> sampler_memo_;
   bool p24_pipeline_enabled_=true,p24_sampler_enabled_=true;
   bool p27_geometry_enabled_=true;
+  // P36: one exact reflected binding bundle per admitted submission. Keep
+  // strong GPU bindings separate from the draw so BindProduced only patches
+  // the draw's own vectors. CPU fetch identities use weak ownership.
+  theft4::p36::FetchKey<render::Image,render::Sampler,render::kFetchCount> p36_key_;
+  std::vector<TextureBinding> p36_textures_;
+  std::vector<SamplerBinding> p36_samplers_;
+  bool p36_enabled_=true;
+  uint64_t p36_hits_=0,p36_misses_=0;
   uint64_t p27_geometry_uploads_=0,p27_geometry_bytes_=0,p27_geometry_fallbacks_=0;
   uint64_t p24_batches_=0,p24_pipeline_hits_=0,p24_pipeline_misses_=0;
   uint64_t p24_sampler_hits_=0,p24_sampler_misses_=0;

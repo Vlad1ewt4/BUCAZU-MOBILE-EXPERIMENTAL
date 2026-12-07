@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstring>
 #include <cstdlib>
+#include <new>
 
 namespace theft4::metal {
 namespace {
@@ -65,6 +66,9 @@ void PlanAdapter::BeginUploadBatch() {
       (unsigned long long)p24_batches_,int(p24_pipeline_enabled_),int(p24_sampler_enabled_),
       (unsigned long long)p24_pipeline_hits_,(unsigned long long)p24_pipeline_misses_,
       (unsigned long long)p24_sampler_hits_,(unsigned long long)p24_sampler_misses_);
+    std::fprintf(stderr,"gta4-metal-p36: batches=%llu enabled=%d binding-hits=%llu binding-misses=%llu\n",
+      (unsigned long long)p24_batches_,int(p36_enabled_),
+      (unsigned long long)p36_hits_,(unsigned long long)p36_misses_);
   }
 }
 void PlanAdapter::AcquireDrawBindings(Draw& draw) {
@@ -155,6 +159,7 @@ bool PlanAdapter::Open(const std::string& libraries,std::string& error) {
   p24_pipeline_enabled_=enabled("THEFT4_P24_PIPELINE_MEMO");p24_sampler_enabled_=enabled("THEFT4_P24_SAMPLER_MEMO");
   p24_batches_=p24_pipeline_hits_=p24_pipeline_misses_=p24_sampler_hits_=p24_sampler_misses_=0;
   p27_geometry_enabled_=enabled("THEFT4_P27_TRANSIENT_GEOMETRY");
+  p36_enabled_=enabled("THEFT4_P36_BINDING_REUSE");p36_hits_=p36_misses_=0;
   p27_geometry_uploads_=p27_geometry_bytes_=p27_geometry_fallbacks_=0;
   pipelines_.clear();render_pipelines_.clear();prepared_.clear();images_.clear();
   if(!pipeline_cache_directory_.empty())try {
@@ -515,7 +520,14 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
   // second time to copy them. Static image declarations were already admitted;
   // GPU-produced bindings keep typed placeholders until ordered replacement.
   if(!vm||(source.pipeline.fragment.hash&&!pm))return Error(error,"Missing admitted game shader interface");
-  if(!vm->bindings.empty()||(pm&&!pm->bindings.empty())) {
+  const bool p36_active=p36_enabled_&&admitted_resources&&upload_batch_active_;
+  if(p36_active&&p36_key_.Matches(vm,pm,source.fetches)) {
+    // Each draw owns its copies. GPU-produced views are resolved later in
+    // order and cannot mutate this static binding bundle.
+    result.textures=p36_textures_;result.samplers=p36_samplers_;
+    if(diagnostics_)++p36_hits_;
+  }else if(!vm->bindings.empty()||(pm&&!pm->bindings.empty())) {
+    if(p36_active&&diagnostics_)++p36_misses_;
     result.textures.reserve(std::popcount(result.pipeline->vertex.textures)+std::popcount(result.pipeline->fragment.textures));
     result.samplers.reserve(std::popcount(result.pipeline->vertex.samplers)+std::popcount(result.pipeline->fragment.samplers));
     // The worker-owned image/sampler caches and dummy_images_ retain these
@@ -551,6 +563,17 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
       return true;
     };
     if(!bind(vm)||(source.pipeline.fragment.hash&&!bind(pm)))return false;
+    if(p36_active) {
+      // Remember only a fully realized, immutable set. Cache allocation
+      // failure must not turn a successfully prepared draw into an error.
+      p36_key_.Clear();
+      try {
+        p36_textures_=result.textures;p36_samplers_=result.samplers;
+        p36_key_.Remember(vm,pm,initialized,source.fetches);
+      } catch(const std::bad_alloc&) {
+        p36_textures_.clear();p36_samplers_.clear();
+      }
+    }
   }
   const auto& v=source.viewport;result.viewport={v[0],v[1],v[2],v[3],v[4],v[5]};
   const auto& s=source.scissor;result.scissor={s[0],s[1],s[2],s[3]};
