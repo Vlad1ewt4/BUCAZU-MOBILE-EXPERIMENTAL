@@ -25,8 +25,11 @@ struct ResourceCacheStats {
   uint64_t page_memory_allocations=0,page_memory_reuses=0,free_page_bytes=0;
   uint64_t prepared_view_hits=0,prepared_view_misses=0;
   uint64_t frame_upload_buffer_creates=0,frame_upload_buffer_reuses=0,frame_upload_resident_bytes=0,frame_uploaded_bytes=0;
+  // P27 cumulative counters, not extra allocations or bytes in the totals above.
+  uint64_t p27_page_transfers=0,p27_geometry_uploads=0,p27_geometry_bytes=0,p27_geometry_fallbacks=0;
+  bool p27_rebalance_enabled=false,p27_geometry_enabled=false;
 };
-// Render-worker-only transient constants. Unlike ResourceCache, these views
+// Render-worker-only transient uploads (constants and eligible geometry). Unlike ResourceCache, these views
 // are valid only while their batch lease is held. The live frame adapter keeps
 // that lease through both CPU encoding and GPU completion. Escaping immutable
 // draws continue to use ResourceCache and never enter this pool.

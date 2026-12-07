@@ -34,7 +34,11 @@ class PlanAdapter {
   size_t SamplerCount() const { return samplers_.size(); }
   ResourceCacheStats ResourceStats() const {
     auto stats=resources_.Stats();stats.prepared_view_hits=prepared_view_hits_;
-    stats.prepared_view_misses=prepared_view_misses_;return stats;
+    stats.prepared_view_misses=prepared_view_misses_;
+    stats.p27_geometry_enabled=p27_geometry_enabled_;
+    stats.p27_geometry_uploads=p27_geometry_uploads_;
+    stats.p27_geometry_bytes=p27_geometry_bytes_;
+    stats.p27_geometry_fallbacks=p27_geometry_fallbacks_;return stats;
   }
   size_t RetireResources(bool bounded=false);
   static MTLPixelFormat PixelFormat(render::Format format);
@@ -134,6 +138,8 @@ class PlanAdapter {
   };
   theft4::HotMemo<HotSampler,128,4> sampler_memo_;
   bool p24_pipeline_enabled_=true,p24_sampler_enabled_=true;
+  bool p27_geometry_enabled_=true;
+  uint64_t p27_geometry_uploads_=0,p27_geometry_bytes_=0,p27_geometry_fallbacks_=0;
   uint64_t p24_batches_=0,p24_pipeline_hits_=0,p24_pipeline_misses_=0;
   uint64_t p24_sampler_hits_=0,p24_sampler_misses_=0;
   id<MTLSamplerState> SamplerForOwner(const std::shared_ptr<const render::Sampler>&,std::string&);

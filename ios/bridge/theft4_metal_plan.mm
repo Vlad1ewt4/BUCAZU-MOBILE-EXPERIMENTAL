@@ -154,6 +154,8 @@ bool PlanAdapter::Open(const std::string& libraries,std::string& error) {
   const auto enabled=[](const char* name){const auto* v=std::getenv(name);return !v||std::strcmp(v,"0")!=0;};
   p24_pipeline_enabled_=enabled("THEFT4_P24_PIPELINE_MEMO");p24_sampler_enabled_=enabled("THEFT4_P24_SAMPLER_MEMO");
   p24_batches_=p24_pipeline_hits_=p24_pipeline_misses_=p24_sampler_hits_=p24_sampler_misses_=0;
+  p27_geometry_enabled_=enabled("THEFT4_P27_TRANSIENT_GEOMETRY");
+  p27_geometry_uploads_=p27_geometry_bytes_=p27_geometry_fallbacks_=0;
   pipelines_.clear();render_pipelines_.clear();prepared_.clear();images_.clear();
   if(!pipeline_cache_directory_.empty())try {
     const auto path=std::filesystem::path(pipeline_cache_directory_)/"recipes.json";
@@ -304,9 +306,20 @@ std::shared_ptr<const Pipeline> PlanAdapter::PipelineFor(const render::Pipeline&
 }
 BufferView PlanAdapter::UploadedViewFor(const std::shared_ptr<const render::Bytes>& source,bool constants,std::string& error) {
   const auto upload=[&]() {
-    if(constants&&frame_upload_batch_) {
+    // P27: bypass the long-lived immutable cache for small, single-owner
+    // geometry/index sources in the live frame adapter only. Their bytes are
+    // held by the upload lease until GPU completion. Shared geometry and
+    // escaping draws retain the original immutable cache route.
+    const bool transient_geometry=!constants&&p27_geometry_enabled_&&
+        frame_upload_batch_&&source->generation&&source.use_count()==1&&
+        !source->value.empty()&&source->value.size()<=64*1024;
+    if((constants||transient_geometry)&&frame_upload_batch_) {
       auto view=frame_upload_batch_->TryUpload(source->value);
-      if(view.buffer){error.clear();return view;}
+      if(view.buffer){
+        if(transient_geometry&&diagnostics_){++p27_geometry_uploads_;p27_geometry_bytes_+=source->value.size();}
+        error.clear();return view;
+      }
+      if(transient_geometry&&diagnostics_)++p27_geometry_fallbacks_;
     }
     return constants?resources_.UniformBuffer(Version(source),source->value,error):
                      resources_.UploadBuffer(Version(source),source->value,error);

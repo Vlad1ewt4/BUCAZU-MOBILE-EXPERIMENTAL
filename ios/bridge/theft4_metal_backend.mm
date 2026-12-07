@@ -188,6 +188,13 @@ class Backend final:public render::FrameBackend {
         (unsigned long long)resources.prepared_view_hits,(unsigned long long)resources.prepared_view_misses,
         (unsigned long long)resources.frame_upload_buffer_creates,(unsigned long long)resources.frame_upload_buffer_reuses,
         (unsigned long long)resources.frame_upload_resident_bytes);
+      char p27_message[512];std::snprintf(p27_message,sizeof(p27_message),
+        "gta4-metal-p27: present=%llu rebalance=%d transient-geometry=%d page-transfers=%llu geometry-uploads=%llu geometry-bytes=%llu geometry-fallbacks=%llu pool-resident=%llu",
+        (unsigned long long)presentations_,int(resources.p27_rebalance_enabled),int(resources.p27_geometry_enabled),
+        (unsigned long long)resources.p27_page_transfers,(unsigned long long)resources.p27_geometry_uploads,
+        (unsigned long long)resources.p27_geometry_bytes,(unsigned long long)resources.p27_geometry_fallbacks,
+        (unsigned long long)resources.frame_upload_resident_bytes);
+      if(diagnostic_)diagnostic_(p27_message);else std::fprintf(stderr,"%s\n",p27_message);
       std::fprintf(stderr,"gta4-metal-attachment-performance: present=%llu avoided-stores=%llu avoided-loads=%llu native-identity-copies=%llu binding-storage-reuses=%llu binding-storage-fresh=%llu host-specializations=%zu host-specialization-fallbacks=%zu\n",
         (unsigned long long)presentations_,(unsigned long long)t.avoided_attachment_stores,
         (unsigned long long)t.avoided_attachment_loads,(unsigned long long)t.native_identity_copies,

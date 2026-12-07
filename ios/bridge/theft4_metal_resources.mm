@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <cstdlib>
+#include "theft4_p27_upload_rebalance.h"
 #include <limits>
 #include <list>
 #include <unordered_map>
@@ -20,7 +22,11 @@ struct FrameUploadPool::Impl {
   const bool diagnostics=!theft4_retail_mode();
   std::mutex mutex;std::array<Slot,slot_count> slots;
   size_t resident=0;
-  uint64_t creates=0,reuses=0,uploaded=0;
+  uint64_t creates=0,reuses=0,uploaded=0,p27_transfers=0;
+  const bool p27_rebalance=[] {
+    const auto* v=std::getenv("THEFT4_P27_REBALANCE_UPLOADS");
+    return !v||std::strcmp(v,"0")!=0;
+  }();
   Impl(Renderer& r,size_t limit):device(r.Device()),budget(limit){}
 };
 FrameUploadPool::FrameUploadPool(Renderer& r,size_t budget):impl_(std::make_shared<Impl>(r,budget)){}
@@ -49,6 +55,13 @@ BufferView FrameUploadPool::Batch::TryUpload(std::span<const uint8_t> bytes) {
   const size_t size=(bytes.size()+255)&~size_t(255);
   if(offset_+size>Impl::page_bytes){++page_;offset_=0;}
   auto& pages=pool_->slots[slot_].pages;
+  // P27: reuse idle pages across slots before allocating new GPU storage.
+  // Busy donors are excluded under the same lock as completion/admission.
+  if(page_==pages.size()&&pool_->p27_rebalance) {
+    std::lock_guard lock(pool_->mutex);
+    if(theft4::TransferIdleUploadPage(pool_->slots,slot_)&&pool_->diagnostics)
+      ++pool_->p27_transfers;
+  }
   if(page_==pages.size()) {
     if(pool_->resident>pool_->budget||Impl::page_bytes>pool_->budget-pool_->resident)return {};
     auto buffer=[pool_->device newBufferWithLength:Impl::page_bytes options:MTLResourceStorageModeShared];
@@ -67,6 +80,8 @@ void FrameUploadPool::AddStats(ResourceCacheStats& stats) const {
   stats.frame_upload_buffer_creates=impl_->creates;stats.frame_upload_buffer_reuses=impl_->reuses;
   stats.frame_upload_resident_bytes=impl_->resident;
   stats.frame_uploaded_bytes=impl_->uploaded;
+  stats.p27_page_transfers=impl_->p27_transfers;
+  stats.p27_rebalance_enabled=impl_->p27_rebalance;
 }
 namespace {
 // Recycle VM backing only after Metal destroys its buffer, including escaped
