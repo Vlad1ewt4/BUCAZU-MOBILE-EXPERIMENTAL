@@ -22,6 +22,8 @@
 #include <rex/runtime.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
+#include <cstdlib>
+#include <cstring>
 
 namespace rex::runtime {
 
@@ -53,7 +55,11 @@ PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
 }
 
 FunctionDispatcher::FunctionDispatcher(rex::memory::Memory* memory, ExportResolver* export_resolver)
-    : memory_(memory), export_resolver_(export_resolver) {}
+    : memory_(memory), export_resolver_(export_resolver),
+      p28_dispatch_([] {
+        const auto* v=std::getenv("THEFT4_P28_RADIX_DISPATCH");
+        return !v||std::strcmp(v,"0")!=0;
+      }()) {}
 
 FunctionDispatcher::~FunctionDispatcher() = default;
 
@@ -239,6 +245,7 @@ uint32_t FunctionDispatcher::FindCallerModuleBase(uint32_t guest_address) {
 
 bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  function_radix::Table<::PPCFunc>::Mutation p28_change(p28_dispatch_);
   assert_true(!module_tables_.empty());
 
   if (!FindModuleByAddress(guest_address)) {
@@ -252,9 +259,11 @@ bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
     REXLOG_ERROR("SetFunction: dispatcher / Memory module-table state out of sync at {:08X}",
                  guest_address);
     function_table_.erase(guest_address);
+    p28_dispatch_.Set(guest_address,nullptr);
     return false;
   }
 
+  p28_dispatch_.Set(guest_address,func);
   if (recording_) {
     recording_addresses_.push_back(guest_address);
   }
@@ -262,6 +271,7 @@ bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
 }
 
 ::PPCFunc* FunctionDispatcher::GetFunction(uint32_t guest_address) {
+  if(auto* func=p28_dispatch_.Find(guest_address))return func;
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
   auto it = function_table_.find(guest_address);
   if (it != function_table_.end()) {
@@ -307,6 +317,7 @@ uint32_t FunctionDispatcher::AllocateThunk(::PPCFunc* func, uint32_t caller_addr
 void FunctionDispatcher::RegisterModule(const std::string& module_id, uint32_t code_base,
                                         RegisterFn register_func) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  function_radix::Table<::PPCFunc>::Mutation p28_change(p28_dispatch_);
   if (recording_) {
     REX_FATAL("RegisterModule called while already recording (re-entrancy)");
     return;
@@ -345,6 +356,7 @@ void FunctionDispatcher::RegisterModule(const std::string& module_id, uint32_t c
 std::optional<std::pair<uint32_t, uint32_t>> FunctionDispatcher::UnregisterModule(
     const std::string& module_id) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  function_radix::Table<::PPCFunc>::Mutation p28_change(p28_dispatch_);
   auto it = module_addresses_.find(module_id);
   if (it == module_addresses_.end()) {
     REXLOG_WARN("UnregisterModule: module '{}' not found", module_id);
@@ -360,6 +372,7 @@ std::optional<std::pair<uint32_t, uint32_t>> FunctionDispatcher::UnregisterModul
 
   for (uint32_t addr : it->second.addresses) {
     function_table_.erase(addr);
+    p28_dispatch_.Set(addr,nullptr);
     memory_->SetFunction(addr, nullptr);
   }
 
@@ -369,6 +382,7 @@ std::optional<std::pair<uint32_t, uint32_t>> FunctionDispatcher::UnregisterModul
     uint32_t pool_end = table_it->next_thunk_address;
     for (uint32_t addr = pool_start; addr < pool_end; addr += 4) {
       function_table_.erase(addr);
+      p28_dispatch_.Set(addr,nullptr);
       memory_->SetFunction(addr, nullptr);
     }
     cleared_range = std::make_pair(pool_start, pool_end);

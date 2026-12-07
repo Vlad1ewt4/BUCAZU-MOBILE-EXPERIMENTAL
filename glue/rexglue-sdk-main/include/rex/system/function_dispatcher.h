@@ -26,6 +26,7 @@
 #include <rex/memory/mapped_memory.h>
 #include <rex/ppc/context.h>
 #include <rex/system/export_resolver.h>
+#include <rex/system/function_radix_dispatch.h>
 #include <rex/system/thread_state.h>
 #include <rex/thread/mutex.h>
 
@@ -147,6 +148,8 @@ class FunctionDispatcher : public IModuleRegistrar {
 
   // Protects dispatcher metadata during module registration and callback dispatch.
   mutable std::recursive_mutex dispatch_mutex_;
+  // P28: bounded positive mirror, never the authoritative registration table.
+  function_radix::Table<::PPCFunc> p28_dispatch_;
 };
 
 }  // namespace rex::runtime
