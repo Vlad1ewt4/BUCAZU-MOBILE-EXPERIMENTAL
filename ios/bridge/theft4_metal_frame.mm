@@ -1,6 +1,7 @@
 #include "theft4_retail_mode.h"
 #include "theft4_metal_frame.h"
 #include "theft4_metal_host_shaders.h"
+#include "theft4_p31_thermal_policy.h"
 #include <algorithm>
 #include <chrono>
 #include <bit>
@@ -417,8 +418,12 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   render::SurfaceContents final;
   theft4::StorageCleanup admission_ranges{[&]{impl_->admission.Clear();}};
   theft4::StorageCleanup upload_views{[&]{impl_->draws.EndUploadBatch();}};
+  // P31: only optional parallel admission is gated; all draw validation remains.
+  const auto p31_tier=theft4::P31EffectiveThermalTier();
+  impl_->admission.parallel_minimum_draws=theft4::P31ThermalPolicy::MinimumDraws(p31_tier);
+  const bool p31_parallel=impl_->p29_parallel_validation&&p31_tier<3;
   if(!render::ValidateFrame(*plan,impl_->contents,final,error,&impl_->draws.IndexRanges(),impl_->admission,
-                            impl_->p29_parallel_validation))return {};
+                            p31_parallel))return {};
   if constexpr(Diagnostics)if(++impl_->p29_submissions%120==1) {
     const auto& a=impl_->admission;
     std::fprintf(stderr,"gta4-metal-p29: enabled=%d batches=%llu parallel-draws=%llu fallbacks=%llu\n",

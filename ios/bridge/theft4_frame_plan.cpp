@@ -372,7 +372,7 @@ static bool PrepareParallelDrawRanges(const FramePlan& f,IndexRangeCache* indice
         ranges.push_back({draw->capture.get(),0,false});
       }
     }
-    if(ranges.size()<512)return false;
+    if(ranges.size()<scratch.parallel_minimum_draws)return false;
     if(!scratch.parallel_indices)scratch.parallel_indices=std::make_unique<IndexRangeCache>();
     struct Job {DrawVertexRanges& ranges;IndexRangeCache* caches[2];bool okay[2]{};};
     Job job{ranges,{indices,scratch.parallel_indices.get()}};

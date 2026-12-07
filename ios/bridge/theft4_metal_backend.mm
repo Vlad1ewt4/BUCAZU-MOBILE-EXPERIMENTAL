@@ -3,6 +3,7 @@
 #include "theft4_metal_frame.h"
 #include "theft4_upload_budget.h"
 #include "theft4_metal_profiling.h"
+#include "theft4_p31_thermal_policy.h"
 #include <algorithm>
 #include <deque>
 #include <thread>
@@ -120,7 +121,17 @@ class Backend final:public render::FrameBackend {
     };
     if(!p25_deferred_admission_&&!admit(error))return false;
     double admission_ms=diagnostics?std::chrono::duration<double,std::milli>(now()-began).count():0;
-    const bool profile_gpu=detailed_gpu_&&!theft4_retail_mode()&&present&&plan->commands.size()>=40&&
+    const auto p31_tier=theft4::P31EffectiveThermalTier();
+    const bool p31_counters=theft4::P31DetailedCountersAllowed(p31_tier);
+    if(diagnostics&&p31_tier!=p31_logged_tier_) {
+      p31_logged_tier_=p31_tier;
+      char p31_message[256];std::snprintf(p31_message,sizeof(p31_message),
+        "gta4-metal-p31: enabled=%d thermal-tier=%u parallel-min-draws=%zu detailed-counters-allowed=%d",
+        int(theft4::P31Enabled()),p31_tier,theft4::P31ThermalPolicy::MinimumDraws(p31_tier),int(p31_counters));
+      if(diagnostic_)diagnostic_(p31_message);else std::fprintf(stderr,"%s\n",p31_message);
+    }
+    // P23 command-buffer timings are unaffected; only costly per-pass counters are gated.
+    const bool profile_gpu=detailed_gpu_&&p31_counters&&!theft4_retail_mode()&&present&&plan->commands.size()>=40&&
         (!profile_attempted_||presentations_-last_profile_presentation_>=180);
     if(profile_gpu){profile_attempted_=true;last_profile_presentation_=presentations_;}
     double drawable_ms=0;Receipt receipt;
@@ -415,6 +426,7 @@ class Backend final:public render::FrameBackend {
   std::string libraries_,failure_;
   uint32_t maximum_;
   bool p25_deferred_admission_=true;
+  unsigned p31_logged_tier_=~0u;
   void (*diagnostic_)(const char*)=nullptr;
   uint64_t presentations_=0;double last_gpu_ms_=0;
   uint32_t slow_submissions_=0;

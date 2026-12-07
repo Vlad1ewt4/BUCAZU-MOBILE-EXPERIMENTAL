@@ -228,6 +228,8 @@ struct FrameValidationScratch {
   DrawVertexRanges parallel_ranges;
   std::unique_ptr<IndexRangeCache> parallel_indices;
   uint64_t parallel_batches=0,parallel_draws=0,parallel_fallbacks=0;
+  // P31: worker-selected admission threshold; standalone validation keeps P29 default.
+  size_t parallel_minimum_draws=512;
   void Clear(){draw_ranges.clear();surfaces.Clear();parallel_ranges.clear();}
 };
 // Admission is transactional. Reads/loads of discarded or undefined content,
