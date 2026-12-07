@@ -310,7 +310,10 @@ math(EXPR ios_aa_length "${ios_aa_end}-${ios_aa_begin}")
 string(SUBSTRING "${ios_startup}" ${ios_aa_begin} ${ios_aa_length} ios_aa_body)
 file(WRITE "${CMAKE_BINARY_DIR}/metal-ios-aa-startup.inc" "void ApplyIosAntiAliasing() {\n${ios_aa_body}\n}\n")
 add_executable(metal_aa_startup_test metal_aa_startup_test.cpp)
-target_include_directories(metal_aa_startup_test PRIVATE "${CMAKE_BINARY_DIR}" "${ROOT}/glue/rexglue-sdk-main/include")
+target_include_directories(metal_aa_startup_test PRIVATE
+  "${CMAKE_BINARY_DIR}"
+  "${ROOT}/glue/rexglue-sdk-main/include"
+  "${ROOT}/glue/rexglue-sdk-main/src/graphics/gta4_native")
 target_compile_definitions(metal_aa_startup_test PRIVATE THEFT4_DIRECT_METAL_BACKEND=1)
 target_compile_options(metal_aa_startup_test PRIVATE -UNDEBUG)
 add_test(NAME metal_headless_aa_startup COMMAND metal_aa_startup_test)
