@@ -6,6 +6,10 @@
 #include <map>
 #include <cstring>
 #include <memory_resource>
+#include "theft4_p29_parallel_ranges.h"
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 
 namespace theft4::render {
 namespace {
@@ -351,9 +355,51 @@ bool SameStorage(const SurfaceView& a,const SurfaceView& b) {
   return a.surface==b.surface&&a.level==b.level&&a.slice==b.slice;
 }
 }
+// Only independent immutable capture checks are parallelized. All ordered
+// pass, attachment, produced-image and content-journal checks remain serial.
+static bool PrepareParallelDrawRanges(const FramePlan& f,IndexRangeCache* indices,
+                                      FrameValidationScratch& scratch) {
+#if defined(__APPLE__)
+  if(!indices)return false;
+  try {
+    auto& ranges=scratch.parallel_ranges;ranges.clear();
+    size_t command_count=0;
+    for(const auto& command:f.commands)if(const auto* pass=std::get_if<Pass>(&command)) {
+      if(pass->commands.size()>20000-command_count)return false;
+      command_count+=pass->commands.size();
+      for(const auto& c:pass->commands)if(const auto* draw=std::get_if<FrameDraw>(&c)) {
+        if(!draw->capture)return false;
+        ranges.push_back({draw->capture.get(),0,false});
+      }
+    }
+    if(ranges.size()<512)return false;
+    if(!scratch.parallel_indices)scratch.parallel_indices=std::make_unique<IndexRangeCache>();
+    struct Job {DrawVertexRanges& ranges;IndexRangeCache* caches[2];bool okay[2]{};};
+    Job job{ranges,{indices,scratch.parallel_indices.get()}};
+    dispatch_apply_f(2,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&job,
+      [](void* context,size_t lane) {
+        auto& job=*static_cast<Job*>(context);
+        try {
+          DrawResourceValidationCache resources;std::string error;
+          const auto range=theft4::P29Split(job.ranges.size(),lane);
+          for(size_t i=range.first;i<range.second;++i) {
+            auto& r=job.ranges[i];
+            if(!Validate(*r.capture,error,nullptr,job.caches[lane],&r.maximum_vertex,&resources,&r.index_has_restart))return;
+          }
+          job.okay[lane]=true;
+        } catch(...) { /* never propagate a C++ exception across GCD */ }
+      });
+    if(!job.okay[0]||!job.okay[1]){++scratch.parallel_fallbacks;return false;}
+    ++scratch.parallel_batches;scratch.parallel_draws+=ranges.size();return true;
+  } catch(...) {++scratch.parallel_fallbacks;return false;}
+#else
+  (void)f;(void)indices;(void)scratch;return false;
+#endif
+}
 static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
                    SurfaceContents& final,std::string& error,IndexRangeCache* indices,
-                   DrawVertexRanges* validated_draws,FrameSurfaceIndex& declarations) {
+                   DrawVertexRanges* validated_draws,FrameSurfaceIndex& declarations,
+                   FrameValidationScratch* parallel_scratch=nullptr) {
   if(!f.sequence||f.surfaces.size()>4096||f.commands.empty()||f.commands.size()>4096)
     return Reject(error,"Invalid ordered frame size or sequence");
   uint64_t subresources=0;
@@ -385,6 +431,11 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
     if(!view_valid(v))return Reject(error,"Initial frame content has an invalid view");
     contents.insert(v);
   }
+  // On any failed speculative validation use the original serial path, which
+  // preserves original rejection ordering and error messages.
+  const bool parallel=parallel_scratch&&validated_draws&&
+      PrepareParallelDrawRanges(f,indices,*parallel_scratch);
+  size_t parallel_index=0;
   size_t draw_count=0;
   for(const auto& command:f.commands) {
     if(const auto* copy=std::get_if<ImageCopy>(&command)) {
@@ -569,7 +620,13 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
       const auto& item=std::get<FrameDraw>(command);
       if(!item.capture)return Reject(error,"Ordered pass has a missing draw");
       uint64_t maximum_vertex=0;bool index_has_restart=false;
-      if(!Validate(*item.capture,error,nullptr,indices,validated_draws?&maximum_vertex:nullptr,&resources,
+      if(parallel) {
+        const auto& ranges=parallel_scratch->parallel_ranges;
+        if(parallel_index>=ranges.size()||ranges[parallel_index].capture!=item.capture.get())
+          return Reject(error,"Parallel draw validation order changed");
+        const auto& r=ranges[parallel_index++];
+        maximum_vertex=r.maximum_vertex;index_has_restart=r.index_has_restart;
+      }else if(!Validate(*item.capture,error,nullptr,indices,validated_draws?&maximum_vertex:nullptr,&resources,
                    validated_draws?&index_has_restart:nullptr))return false;
       if(validated_draws)validated_draws->push_back({item.capture.get(),maximum_vertex,index_has_restart});
       const auto& c=*item.capture;const auto& p=c.draw.pipeline;
@@ -613,9 +670,10 @@ bool ValidateFrame(const FramePlan& f,const SurfaceContents& initial,
 }
 bool ValidateFrame(const FramePlan& f,const SurfaceContents& initial,
                    SurfaceContents& final,std::string& error,IndexRangeCache* indices,
-                   FrameValidationScratch& scratch) {
+                   FrameValidationScratch& scratch,bool parallel) {
   scratch.Clear();
-  if(!ValidateFrameImpl(f,initial,final,error,indices,&scratch.draw_ranges,scratch.surfaces)) {
+  if(!ValidateFrameImpl(f,initial,final,error,indices,&scratch.draw_ranges,scratch.surfaces,
+                        parallel?&scratch:nullptr)) {
     scratch.Clear();return false;
   }
   return true;

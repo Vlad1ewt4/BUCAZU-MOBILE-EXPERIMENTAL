@@ -6,6 +6,8 @@
 #include <bit>
 #include <map>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -67,6 +69,11 @@ struct FrameAdapter::Impl {
   std::map<render::SurfaceKey,Entry> surfaces;
   render::SurfaceContents contents;
   render::FrameValidationScratch admission;
+  const bool p29_parallel_validation=[] {
+    const auto* v=std::getenv("THEFT4_P29_PARALLEL_VALIDATION");
+    return !v||std::strcmp(v,"0")!=0;
+  }();
+  uint64_t p29_submissions=0;
   render::FrameAttachmentAnalysis attachments;
   FrameResourceStats stats;
   FrameTiming timing;
@@ -410,7 +417,14 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   render::SurfaceContents final;
   theft4::StorageCleanup admission_ranges{[&]{impl_->admission.Clear();}};
   theft4::StorageCleanup upload_views{[&]{impl_->draws.EndUploadBatch();}};
-  if(!render::ValidateFrame(*plan,impl_->contents,final,error,&impl_->draws.IndexRanges(),impl_->admission))return {};
+  if(!render::ValidateFrame(*plan,impl_->contents,final,error,&impl_->draws.IndexRanges(),impl_->admission,
+                            impl_->p29_parallel_validation))return {};
+  if constexpr(Diagnostics)if(++impl_->p29_submissions%120==1) {
+    const auto& a=impl_->admission;
+    std::fprintf(stderr,"gta4-metal-p29: enabled=%d batches=%llu parallel-draws=%llu fallbacks=%llu\n",
+      int(impl_->p29_parallel_validation),(unsigned long long)a.parallel_batches,
+      (unsigned long long)a.parallel_draws,(unsigned long long)a.parallel_fallbacks);
+  }
   const auto& draw_ranges=impl_->admission.draw_ranges;
   const auto& surface_index=impl_->admission.surfaces;
   render::AnalyzeFrameAttachments(*plan,impl_->attachments,&surface_index);

@@ -223,7 +223,12 @@ using DrawVertexRanges=std::vector<DrawVertexRange>;
 struct FrameValidationScratch {
   DrawVertexRanges draw_ranges;
   FrameSurfaceIndex surfaces;
-  void Clear(){draw_ranges.clear();surfaces.Clear();}
+  // P29: independent capture validation. Borrowed pointers are batch-local;
+  // the secondary index cache holds only weak source ownership.
+  DrawVertexRanges parallel_ranges;
+  std::unique_ptr<IndexRangeCache> parallel_indices;
+  uint64_t parallel_batches=0,parallel_draws=0,parallel_fallbacks=0;
+  void Clear(){draw_ranges.clear();surfaces.Clear();parallel_ranges.clear();}
 };
 // Admission is transactional. Reads/loads of discarded or undefined content,
 // render/sample feedback, mismatched resolves and incompatible draw targets
@@ -236,5 +241,5 @@ bool ValidateFrame(const FramePlan&,const SurfaceContents& initial,
 // scratch ranges are empty on failure and must be cleared after consumption.
 bool ValidateFrame(const FramePlan&,const SurfaceContents& initial,
                    SurfaceContents& final,std::string& error,IndexRangeCache* indices,
-                   FrameValidationScratch& scratch);
+                   FrameValidationScratch& scratch,bool parallel=false);
 }
