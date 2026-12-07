@@ -7,6 +7,9 @@
 #include <chrono>
 #include <charconv>
 #include <cstring>
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -278,11 +281,18 @@ bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& 
   return true;
 }
 
-// Small session-local cache of fully validated disk results. Do not use it
-// during offline preparation: that path must continue validating disk bytes.
-constexpr size_t kRuntimeCacheBudget = 4u * 1024u * 1024u;
-constexpr size_t kRuntimeCacheMaxEntries = 64;
-constexpr size_t kRuntimeCacheMaxPayload = 256u * 1024u;
+// P30: indexed, bounded texture streaming cache. Cache bytes remain validated
+// by the original disk reader. Offline preparation does not use this cache.
+bool P30StreamCacheEnabled() {
+  static const bool enabled=[] {
+    const auto* value=std::getenv("THEFT4_P30_STREAM_CACHE");
+    return !value||std::strcmp(value,"0")!=0;
+  }();
+  return enabled;
+}
+size_t RuntimeCacheBudget() { return P30StreamCacheEnabled()?16u*1024u*1024u:4u*1024u*1024u; }
+size_t RuntimeCacheMaxEntries() { return P30StreamCacheEnabled()?512u:64u; }
+size_t RuntimeCacheMaxPayload() { return P30StreamCacheEnabled()?1024u*1024u:256u*1024u; }
 
 struct RuntimeCacheStamp {
   uintmax_t size = 0;
@@ -305,11 +315,13 @@ struct RuntimeCacheEntry {
   std::filesystem::path path;
   RuntimeCacheStamp stamp;
   std::vector<Mip> source_mips;
-  Prepared prepared;
+  std::shared_ptr<const Prepared> prepared;
   size_t charge = 0;
 };
 std::mutex runtime_cache_mutex;
 std::list<RuntimeCacheEntry> runtime_cache;
+using RuntimeIterator=std::list<RuntimeCacheEntry>::iterator;
+std::unordered_map<std::filesystem::path,RuntimeIterator> runtime_index;
 size_t runtime_cache_bytes = 0;
 
 bool RuntimeLayoutMatches(const RuntimeCacheEntry& entry, const Input& input) {
@@ -317,63 +329,99 @@ bool RuntimeLayoutMatches(const RuntimeCacheEntry& entry, const Input& input) {
       std::equal(entry.source_mips.begin(), entry.source_mips.end(), input.mips.begin(),
                  [](const Mip& a, const Mip& b) { return MipIdentity(a) == MipIdentity(b); });
 }
-void EraseRuntimeEntry(std::list<RuntimeCacheEntry>::iterator it) {
-  runtime_cache_bytes -= it->charge;
+// All list/index operations run under runtime_cache_mutex. Hash collisions
+// are resolved by exact filesystem::path equality.
+RuntimeIterator FindRuntimeEntry(const std::filesystem::path& path) {
+  if(P30StreamCacheEnabled()) {
+    const auto found=runtime_index.find(path);
+    return found==runtime_index.end()?runtime_cache.end():found->second;
+  }
+  return std::find_if(runtime_cache.begin(),runtime_cache.end(),
+      [&](const auto& entry){return entry.path==path;});
+}
+void EraseRuntimeEntry(RuntimeIterator it) {
+  if(P30StreamCacheEnabled())runtime_index.erase(it->path);
+  runtime_cache_bytes-=it->charge;
   runtime_cache.erase(it);
 }
 bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
                       Prepared* output) {
-  std::lock_guard lock(runtime_cache_mutex);
-  for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
-    if (it->path != path) continue;
-    // Experimental session cache: disk bytes were validated on insertion.
-    // Do not stat the same file twice on every RAM hit. Cache deletion clears
-    // this LRU; external file edits require a fresh process. Disk misses still
-    // follow the original checksum and stamp validation path.
-    if (!RuntimeLayoutMatches(*it, input)) {
-      EraseRuntimeEntry(it);
+  std::shared_ptr<const Prepared> snapshot;
+  {
+    std::lock_guard lock(runtime_cache_mutex);
+    auto it=FindRuntimeEntry(path);
+    if(it==runtime_cache.end())return false;
+    if(!RuntimeLayoutMatches(*it,input)) {
+      // Read-ahead cannot invalidate the authoritative demand working set.
+      if(output||!P30StreamCacheEnabled())EraseRuntimeEntry(it);
       return false;
     }
-    if (output) {
-      *output = it->prepared;
-      output->runtime_cache_hit = true;
-      runtime_cache.splice(runtime_cache.begin(), runtime_cache, it);
+    if(!output)return true;
+    runtime_cache.splice(runtime_cache.begin(),runtime_cache,it);
+    if(!P30StreamCacheEnabled()) {
+      *output=*it->prepared;output->runtime_cache_hit=true;return true;
     }
-    // A speculative prefetch must not copy bytes or promote already warm
-    // entries. Only actual demand changes their LRU order.
-    return true;
+    snapshot=it->prepared;
   }
-  return false;
+  // Copy potentially large payloads without blocking cache lookup or prefetch.
+  // A shared immutable snapshot survives concurrent eviction, not replacement.
+  *output=*snapshot;output->runtime_cache_hit=true;return true;
 }
-void StoreRuntimeCache(const std::filesystem::path& path, const Input& input,
-                       const Prepared& prepared, const RuntimeCacheStamp& stamp) {
-  if (!prepared.cache_hit || prepared.payload.empty() ||
-      prepared.payload.size() > kRuntimeCacheMaxPayload) return;
-  RuntimeCacheEntry entry{path, stamp,
-      std::vector<Mip>(input.mips.begin(), input.mips.end()), prepared, 0};
-  entry.charge = sizeof(RuntimeCacheEntry) + entry.prepared.payload.capacity() +
-      (entry.source_mips.capacity() + entry.prepared.mips.capacity()) * sizeof(Mip) +
-      entry.path.native().size() * sizeof(std::filesystem::path::value_type);
-  if (entry.charge > kRuntimeCacheBudget) return;
-  std::lock_guard lock(runtime_cache_mutex);
-  for (auto it = runtime_cache.begin(); it != runtime_cache.end(); ++it) {
-    if (it->path == path) {
-      EraseRuntimeEntry(it);
-      break;
+bool StoreRuntimeCache(const std::filesystem::path& path, const Input& input,
+                       const Prepared& prepared, const RuntimeCacheStamp& stamp,
+                       bool speculative=false) {
+  if(!prepared.cache_hit||prepared.payload.empty()||
+     prepared.payload.size()>RuntimeCacheMaxPayload())return false;
+  try {
+    RuntimeCacheEntry entry{path,stamp,
+      std::vector<Mip>(input.mips.begin(),input.mips.end()),
+      std::make_shared<const Prepared>(prepared),0};
+    // Charge both path copies plus an allowance for index/list/control nodes.
+    entry.charge=sizeof(RuntimeCacheEntry)+sizeof(Prepared)+128+
+      entry.prepared->payload.capacity()+
+      (entry.source_mips.capacity()+entry.prepared->mips.capacity())*sizeof(Mip)+
+      2*entry.path.native().size()*sizeof(std::filesystem::path::value_type);
+    const auto budget=RuntimeCacheBudget();const auto limit=RuntimeCacheMaxEntries();
+    if(entry.charge>budget)return false;
+    std::lock_guard lock(runtime_cache_mutex);
+    auto old=FindRuntimeEntry(path);
+    if(speculative&&P30StreamCacheEnabled()) {
+      // No eviction and no promotion for speculative work. Only demand may
+      // displace a cached entry. Avoid a redundant replacement after a race.
+      if(old!=runtime_cache.end()||runtime_cache.size()>=limit||
+          runtime_cache_bytes>budget-entry.charge)return false;
+    } else {
+      if(old!=runtime_cache.end())EraseRuntimeEntry(old);
+      while(!runtime_cache.empty()&&(runtime_cache.size()>=limit||
+          runtime_cache_bytes>budget-entry.charge))EraseRuntimeEntry(std::prev(runtime_cache.end()));
     }
+    // A speculative entry starts cold; it becomes hot only on demand.
+    const auto where=speculative&&P30StreamCacheEnabled()?runtime_cache.end():runtime_cache.begin();
+    auto inserted=runtime_cache.insert(where,std::move(entry));
+    if(P30StreamCacheEnabled()) {
+      try {
+        if(!runtime_index.emplace(inserted->path,inserted).second) {
+          runtime_cache.erase(inserted);return false;
+        }
+      } catch(...) {runtime_cache.erase(inserted);throw;}
+    }
+    runtime_cache_bytes+=inserted->charge;
+    return true;
+  } catch(const std::bad_alloc&) {
+    // RAM caching is optional. The already validated demand result remains usable.
+    return false;
   }
-  while (!runtime_cache.empty() &&
-         (runtime_cache.size() >= kRuntimeCacheMaxEntries ||
-          runtime_cache_bytes > kRuntimeCacheBudget - entry.charge)) {
-    EraseRuntimeEntry(std::prev(runtime_cache.end()));
-  }
-  runtime_cache.push_front(std::move(entry));
-  runtime_cache_bytes += runtime_cache.front().charge;
 }
 void ClearRuntimeCache() {
   std::lock_guard lock(runtime_cache_mutex);
-  runtime_cache.clear();
-  runtime_cache_bytes = 0;
+  runtime_index.clear();runtime_cache.clear();runtime_cache_bytes=0;
+}
+// Called without cache_mutex; no nested locks or filesystem operations here.
+bool RuntimePrefetchHasRoom(size_t payload_bytes) {
+  if(!P30StreamCacheEnabled())return true;
+  std::lock_guard lock(runtime_cache_mutex);
+  return runtime_cache.size()<RuntimeCacheMaxEntries()&&
+      payload_bytes<=RuntimeCacheBudget()-runtime_cache_bytes;
 }
 
 bool WriteCache(const std::filesystem::path& path, const Input& input,
@@ -515,7 +563,7 @@ static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& 
   if (runtime) {
     for (const Mip& mip : input.mips) {
       const uint64_t bytes = uint64_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) * 16;
-      if (bytes > kRuntimeCacheMaxPayload - runtime_payload_size) {
+      if (bytes > RuntimeCacheMaxPayload() - runtime_payload_size) {
         runtime = false;
         break;
       }
@@ -589,9 +637,10 @@ bool PrefetchRuntimeCache(const Input& input, const std::filesystem::path& root)
   for (const Mip& mip : input.mips) {
     if (mip.depth != 1) return false;
     const uint64_t bytes = uint64_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) * 16;
-    if (bytes > kRuntimeCacheMaxPayload - total) return false;
+    if (bytes > RuntimeCacheMaxPayload() - total) return false;
     total += size_t(bytes);
   }
+  if(!RuntimePrefetchHasRoom(total))return false;
   const auto path = root / "astc-v1" / (CacheKey(input) + ".bin");
   // Coordinate with disk writes and deletion. Speculation never waits for
   // another writer; normal demand can still use the original synchronous path.
@@ -600,10 +649,9 @@ bool PrefetchRuntimeCache(const Input& input, const std::filesystem::path& root)
   RuntimeCacheStamp before, after;
   Prepared prepared;
   if (!ReadRuntimeStamp(path, before) ||
-      !ReadCache(path, input, prepared, kRuntimeCacheMaxPayload) ||
+      !ReadCache(path, input, prepared, RuntimeCacheMaxPayload()) ||
       !ReadRuntimeStamp(path, after) || !(before == after)) return false;
-  StoreRuntimeCache(path, input, prepared, after);
-  return true;
+  return StoreRuntimeCache(path,input,prepared,after,true);
 }
 
 bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation_root,
