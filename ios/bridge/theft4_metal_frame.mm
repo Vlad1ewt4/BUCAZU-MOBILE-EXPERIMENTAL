@@ -71,6 +71,10 @@ struct FrameAdapter::Impl {
   std::map<render::SurfaceKey,Entry> surfaces;
   render::SurfaceContents contents;
   render::FrameValidationScratch admission;
+  const bool p39_native_view_cache_bypass=[] {
+    const char* v=std::getenv("THEFT4_P39_NATIVE_VIEW_CACHE_BYPASS");
+    return !v||std::strcmp(v,"0")!=0;
+  }();
   const bool p38_depth_view_fastpath=[] {
     const char* v=std::getenv("THEFT4_P38_DEPTH_VIEW_FASTPATH");
     return !v||std::strcmp(v,"0")!=0;
@@ -207,7 +211,6 @@ struct FrameAdapter::Impl {
       error="Missing retained sampleable Metal allocation";return nil;
     }
     auto& entry=it->second;
-    if(auto found=entry.sampled_ranges.find(view);found!=entry.sampled_ranges.end())return found->second;
     auto format=PlanAdapter::PixelFormat(view.format==render::Format::Invalid ? entry.descriptor.format : view.format);
     if(view.aspect==render::Aspect::Stencil&&format==MTLPixelFormatDepth32Float_Stencil8)format=MTLPixelFormatX32_Stencil8;
     const std::array identity{render::Swizzle::Red,render::Swizzle::Green,render::Swizzle::Blue,render::Swizzle::Alpha};
@@ -216,17 +219,17 @@ struct FrameAdapter::Impl {
     const auto texture_type=entry.descriptor.samples>1 ? MTLTextureType2DMultisample : Type(view.kind);
     // No format or channel reinterpretation, and the range spans exactly
     // the single subresource. Sampling the original allocation is equivalent.
-    if(view.aspect==render::Aspect::Color&&view.kind==render::ImageKind::Texture2D&&
-       entry.descriptor.kind==render::ImageKind::Texture2D&&entry.descriptor.samples==1&&
-       entry.descriptor.levels==1&&entry.descriptor.layers==1&&
-       view.level==0&&view.levels==1&&view.slice==0&&view.slices==1&&
-       view.swizzle==identity&&format==entry.texture.pixelFormat)
-      return entry.texture;
+    const bool native_color_view=
+        view.aspect==render::Aspect::Color&&view.kind==render::ImageKind::Texture2D&&
+        entry.descriptor.kind==render::ImageKind::Texture2D&&entry.descriptor.samples==1&&
+        entry.descriptor.levels==1&&entry.descriptor.layers==1&&
+        view.level==0&&view.levels==1&&view.slice==0&&view.slices==1&&
+        view.swizzle==identity&&format==entry.texture.pixelFormat;
     // P38: a plain, single-subresource 2D depth map needs no Metal texture
     // view when its native format and sampling contract are unchanged. This
     // is the common shadow-map path; stencil, arrays, mips, swizzles, MSAA and
     // format reinterpretations deliberately keep the original view creation.
-    if(P38CanReuseDepthTexture({
+    const bool native_depth_view=P38CanReuseDepthTexture({
         p38_depth_view_fastpath,
         view.aspect==render::Aspect::Depth,
         view.kind==render::ImageKind::Texture2D,
@@ -235,8 +238,15 @@ struct FrameAdapter::Impl {
         view.swizzle==identity,
         format==entry.texture.pixelFormat,
         entry.descriptor.samples,entry.descriptor.levels,entry.descriptor.layers,
-        view.level,view.levels,view.slice,view.slices}))
+        view.level,view.levels,view.slice,view.slices});
+    // P39: native full-size 2D color/depth views are returned directly and
+    // are never inserted into sampled_ranges. Check them before the ordered
+    // map lookup to avoid a redundant tree traversal on common texture fetches.
+    // Set the flag to 0 to restore the P38 lookup order for A/B measurements.
+    if(p39_native_view_cache_bypass&&(native_color_view||native_depth_view))
       return entry.texture;
+    if(auto found=entry.sampled_ranges.find(view);found!=entry.sampled_ranges.end())return found->second;
+    if(native_color_view||native_depth_view)return entry.texture;
     id<MTLTexture> texture=nil;
     if(view.swizzle==identity) {
       texture=[entry.texture newTextureViewWithPixelFormat:format textureType:texture_type
