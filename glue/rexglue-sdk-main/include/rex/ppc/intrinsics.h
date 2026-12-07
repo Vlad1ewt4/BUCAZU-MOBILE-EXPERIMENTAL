@@ -27,8 +27,28 @@
 #endif
 
 #include <rex/types.h>
+#include <rex/platform.h>
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+#include <rex/ppc/theft4_p34_neon.h>
+#endif
 
 namespace rex::ppc {
+
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+// Copying the 16-byte representation is optimized into register moves;
+// no assumptions about SIMDe's private union layout or alignment.
+inline uint8x16_t P34NativeBytes(simde__m128i value) {
+  static_assert(sizeof(value)==sizeof(uint8x16_t));
+  uint8x16_t out;
+  std::memcpy(&out,&value,sizeof(out));
+  return out;
+}
+inline simde__m128i P34SimdeBytes(uint8x16_t value) {
+  simde__m128i out;
+  std::memcpy(&out,&value,sizeof(out));
+  return out;
+}
+#endif
 
 //=============================================================================
 // Vector Load/Store Mask Tables
@@ -157,10 +177,14 @@ inline simde__m128 simde_mm_cvtepu32_ps_(simde__m128i src1) {
 
 // Permute bytes from two vectors based on control vector
 inline simde__m128i simde_mm_perm_epi8_(simde__m128i a, simde__m128i b, simde__m128i c) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::Permute(P34NativeBytes(a),P34NativeBytes(b),P34NativeBytes(c)));
+#else
   simde__m128i d = simde_mm_set1_epi8(0xF);
   simde__m128i e = simde_mm_sub_epi8(d, simde_mm_and_si128(c, d));
   return simde_mm_blendv_epi8(simde_mm_shuffle_epi8(a, e), simde_mm_shuffle_epi8(b, e),
                               simde_mm_slli_epi32(c, 3));
+#endif
 }
 
 // Unsigned 8-bit compare greater than
@@ -281,6 +305,9 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
 // Bits 121:124 within the byte are extracted as (byte >> 3) & 0xF
 // PPC left shift = shift towards MSB (lower PPC addresses) = shift towards higher x86 addresses
 inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::OctetShift(P34NativeBytes(a),P34NativeBytes(b),true));
+#else
   int shift_bytes = (simde_mm_extract_epi8(b, 0) >> 3) & 0xF;
   if (shift_bytes == 0)
     return a;
@@ -305,6 +332,7 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
 #else
 #error "Unsupported architecture for simde_mm_vslo (only x86_64 and ARM64 supported)"
 #endif
+#endif
 }
 
 // Vector Shift Right by Octet - shift entire vector right by bytes in bits [121:124] of vB
@@ -312,6 +340,9 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
 // Bits 121:124 within the byte are extracted as (byte >> 3) & 0xF
 // PPC right shift = shift towards LSB (higher PPC addresses) = shift towards lower x86 addresses
 inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::OctetShift(P34NativeBytes(a),P34NativeBytes(b),false));
+#else
   int shift_bytes = (simde_mm_extract_epi8(b, 0) >> 3) & 0xF;
   if (shift_bytes == 0)
     return a;
@@ -336,10 +367,14 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
 #else
 #error "Unsupported architecture for simde_mm_vsro (only x86_64 and ARM64 supported)"
 #endif
+#endif
 }
 
 // Variable 16-bit shift left: widen to 32-bit, shift, narrow back
 inline simde__m128i simde_mm_sllv_epi16(simde__m128i a, simde__m128i count) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::ShiftLeft16(P34NativeBytes(a),P34NativeBytes(count)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -351,10 +386,14 @@ inline simde__m128i simde_mm_sllv_epi16(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask16);
   r_hi = simde_mm_and_si128(r_hi, mask16);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 // Variable 16-bit logical right shift: widen to 32-bit, shift, narrow back
 inline simde__m128i simde_mm_srlv_epi16(simde__m128i a, simde__m128i count) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::ShiftRight16(P34NativeBytes(a),P34NativeBytes(count)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -363,10 +402,14 @@ inline simde__m128i simde_mm_srlv_epi16(simde__m128i a, simde__m128i count) {
   simde__m128i r_lo = simde_mm_srlv_epi32(a_lo, s_lo);
   simde__m128i r_hi = simde_mm_srlv_epi32(a_hi, s_hi);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 // Variable 16-bit arithmetic right shift: sign-extend to 32-bit, shift, narrow back
 inline simde__m128i simde_mm_srav_epi16(simde__m128i a, simde__m128i count) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::ShiftArithmetic16(P34NativeBytes(a),P34NativeBytes(count)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   // Sign-extend a: duplicate each 16-bit lane, then arithmetic shift right by 16
   simde__m128i a_lo = simde_mm_srai_epi32(simde_mm_unpacklo_epi16(a, a), 16);
@@ -376,10 +419,14 @@ inline simde__m128i simde_mm_srav_epi16(simde__m128i a, simde__m128i count) {
   simde__m128i r_lo = simde_mm_srav_epi32(a_lo, s_lo);
   simde__m128i r_hi = simde_mm_srav_epi32(a_hi, s_hi);
   return simde_mm_packs_epi32(r_lo, r_hi);
+#endif
 }
 
 // Variable 8-bit shift left: widen to 16-bit, shift, narrow back
 inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
+#if defined(__aarch64__) && REX_PLATFORM_IOS && !defined(THEFT4_P34_LEGACY_SIMD)
+  return P34SimdeBytes(p34::ShiftLeft8(P34NativeBytes(a),P34NativeBytes(count)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi8(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi8(a, zero);
@@ -391,6 +438,7 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask8);
   r_hi = simde_mm_and_si128(r_hi, mask8);
   return simde_mm_packus_epi16(r_lo, r_hi);
+#endif
 }
 
 }  // namespace rex::ppc
