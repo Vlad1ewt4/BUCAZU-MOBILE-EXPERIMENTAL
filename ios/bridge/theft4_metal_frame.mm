@@ -346,8 +346,14 @@ Receipt FrameAdapter::SubmitAndPresent(const std::shared_ptr<const render::Frame
   if(!drawable||!target.id||!target.generation){error="Missing ordered Metal presentation target";return {};}
   return SubmitFrame(plan,target,drawable,error,published,profile_gpu);
 }
+Receipt FrameAdapter::SubmitDeferred(const std::shared_ptr<const render::FramePlan>& plan,
+    render::SurfaceKey target,const AdmissionGate& gate,std::string& error,
+    render::SurfaceContents* published,bool profile_gpu) {
+  if(!gate||bool(target.id)!=bool(target.generation)){error="Invalid deferred Metal admission";return {};}
+  return SubmitFrame(plan,target,nil,error,published,profile_gpu,&gate);
+}
 template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shared_ptr<const render::FramePlan>& plan,
-                                 render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu) {
+                                 render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate) {
   using Clock=std::chrono::steady_clock;
   const auto clock_now=[] {if constexpr(Diagnostics)return Clock::now();else return Clock::time_point{};};
   const auto probe_now=[&] { if constexpr(Diagnostics) return probe_enabled_?Clock::now():Clock::time_point{}; else return Clock::time_point{}; };
@@ -361,7 +367,7 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     before_bindings_fresh=impl_->draws.binding_storage_.Misses();
   }
   if(!plan){error="Missing ordered Metal frame plan";return {};}
-  if(drawable) {
+  if(drawable||(gate&&target.id)) {
     if(!plan->output||*plan->output!=render::SurfaceView{target,0,0,render::Aspect::Color}) {
       error="Drawable must be the declared ordered frame output";return {};
     }
@@ -395,10 +401,12 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     }
   }
   profile_gpu=profile_gpu&&Diagnostics;
-  const auto retire_begin=probe_now();
-  RetireResources(true);
-  const auto retire_end=probe_now();
-  impl_->draws.BeginFrameUploadBatch(impl_->reuse_frame_uploads?impl_->uploads.Acquire():nullptr);
+  Clock::time_point retire_begin{},retire_end{};
+  const auto prepare_resources=[&] {
+    retire_begin=probe_now();RetireResources(true);retire_end=probe_now();
+    impl_->draws.BeginFrameUploadBatch(impl_->reuse_frame_uploads?impl_->uploads.Acquire():nullptr);
+  };
+  if(!gate)prepare_resources();
   render::SurfaceContents final;
   theft4::StorageCleanup admission_ranges{[&]{impl_->admission.Clear();}};
   theft4::StorageCleanup upload_views{[&]{impl_->draws.EndUploadBatch();}};
@@ -411,6 +419,17 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   uint64_t avoided_stores=0,avoided_loads=0,native_copies=0,render_passes=0,image_copies=0,avoided_clear_passes=0;
   size_t draw_range_index=0;
   const auto validated=clock_now();
+  // P25: the previous command buffer can execute while the current immutable
+  // plan is validated. No GPU resource realization or submission before gate.
+  auto gate_begin=validated,gate_end=validated;
+  if(gate) {
+    gate_begin=clock_now();
+    if(!(*gate)(drawable,error))return {};
+    gate_end=clock_now();
+    if(bool(drawable)!=bool(target.id)){error="Deferred Metal drawable does not match target";return {};}
+    // Reap resources only after admission has released prior frame owners.
+    prepare_resources();
+  }
   for(const auto& surface:plan->surfaces)
     if(!impl_->Ensure(surface,drawable&&surface->key==target ? drawable.texture : nil,error))return {};
   // Admission validates the entire immutable plan before encoding. Metal does
@@ -527,7 +546,8 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   if constexpr(Diagnostics) {
   const auto ended=clock_now();const auto after_resources=ImmutableStats();
   const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
-  FrameTiming timing;timing.validation_ms=ms(begin,validated);timing.preparation_ms=ms(validated,prepared_at);
+  FrameTiming timing;timing.validation_ms=ms(begin,validated);
+  timing.preparation_ms=std::max(0.0,ms(validated,prepared_at)-ms(gate_begin,gate_end));
   timing.encoding_ms=ms(prepared_at,ended);timing.commands=plan->commands.size();timing.encoder=frame.Stats();timing.draws=timing.encoder.draws;
   if(probe_enabled_) {
     timing.retirement_ms=ms(retire_begin,retire_end);timing.begin_frame_ms=ms(begin_frame_start,begin_frame_end);
@@ -549,9 +569,9 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   return receipt;
 }
 Receipt FrameAdapter::SubmitFrame(const std::shared_ptr<const render::FramePlan>& plan,
-    render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu) {
-  return impl_->diagnostics ? SubmitFrameImpl<true>(plan,target,drawable,error,published,profile_gpu)
-                            : SubmitFrameImpl<false>(plan,target,drawable,error,published,profile_gpu);
+    render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate) {
+  return impl_->diagnostics ? SubmitFrameImpl<true>(plan,target,drawable,error,published,profile_gpu,gate)
+                            : SubmitFrameImpl<false>(plan,target,drawable,error,published,profile_gpu,gate);
 }
 id<MTLTexture> FrameAdapter::Output(const render::FramePlan& plan,std::string& error) {
   if(!plan.output||!impl_->contents.contains(*plan.output)) {

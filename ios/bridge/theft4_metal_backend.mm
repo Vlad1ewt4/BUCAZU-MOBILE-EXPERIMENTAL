@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <TargetConditionals.h>
 namespace theft4::metal {
@@ -46,7 +47,12 @@ class Backend final:public render::FrameBackend {
     }
     const auto upload_budget=ImmutableUploadBudget(NSProcessInfo.processInfo.physicalMemory,caps_.bc_textures);
     adapter_=std::make_unique<FrameAdapter>(*renderer_,128,upload_budget);
+    const auto* p25=std::getenv("THEFT4_P25_DEFER_ADMISSION");
+    p25_deferred_admission_=!p25||p25[0]!='0'||p25[1]!='\0';
     if(!theft4_retail_mode()) {
+      char p25_message[128];std::snprintf(p25_message,sizeof(p25_message),
+          "gta4-metal-p25: deferred-admission=%d maximum-in-flight=%u",int(p25_deferred_admission_),maximum_);
+      if(diagnostic_)diagnostic_(p25_message);else std::fprintf(stderr,"%s\n",p25_message);
       probe_session_=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count());
       detailed_gpu_=DetailedGpuProfilingEnabled();
@@ -104,15 +110,33 @@ class Backend final:public render::FrameBackend {
     const auto queue_before=pending_.size();
     double receipt_wait_ms=0;
     adapter_->SetSubmitProbeEnabled(sample);
-    // Reap completed work and bound admission before acquiring a scarce drawable.
-    while(!pending_.empty() && (pending_.front().receipt.Completed() || pending_.size()>=maximum_)) {
-      if(!FinishOldest(error,sample?&receipt_wait_ms:nullptr))return false;
-    }
-    const auto admitted=now();
+    // P25 defers this same FIFO admission gate until immutable CPU validation
+    // is complete. The legacy path remains selectable without rebuilding.
+    const auto admit=[&](std::string& gate_error) {
+      while(!pending_.empty() && (pending_.front().receipt.Completed() || pending_.size()>=maximum_)) {
+        if(!FinishOldest(gate_error,sample?&receipt_wait_ms:nullptr))return false;
+      }
+      return true;
+    };
+    if(!p25_deferred_admission_&&!admit(error))return false;
+    double admission_ms=diagnostics?std::chrono::duration<double,std::milli>(now()-began).count():0;
     const bool profile_gpu=detailed_gpu_&&!theft4_retail_mode()&&present&&plan->commands.size()>=40&&
         (!profile_attempted_||presentations_-last_profile_presentation_>=180);
     if(profile_gpu){profile_attempted_=true;last_profile_presentation_=presentations_;}
     double drawable_ms=0;Receipt receipt;
+    const auto acquire_drawable=[&](id<CAMetalDrawable> __strong& drawable,std::string& gate_error) {
+      const auto drawable_begin=now();
+      drawable=[layer_ nextDrawable];
+      if(diagnostics)drawable_ms=std::chrono::duration<double,std::milli>(now()-drawable_begin).count();
+      if(!drawable){gate_error="Metal drawable temporarily unavailable";return false;}
+      return true;
+    };
+    const FrameAdapter::AdmissionGate deferred_gate=[&](id<CAMetalDrawable> __strong& drawable,std::string& gate_error) {
+      const auto late_begin=now();
+      if(!admit(gate_error))return false;
+      if(diagnostics)admission_ms+=std::chrono::duration<double,std::milli>(now()-late_begin).count();
+      return !present||acquire_drawable(drawable,gate_error);
+    };
     @autoreleasepool {
       if(present) {
         render::PresentationTarget target;
@@ -124,12 +148,15 @@ class Backend final:public render::FrameBackend {
            plan->output->level || plan->output->slice || plan->output->aspect!=render::Aspect::Color) {
           error="Frame output does not match the current Metal drawable";return false;
         }
-        const auto drawable_begin=now();
-        id<CAMetalDrawable> drawable=[layer_ nextDrawable];
-        if(diagnostics)drawable_ms=std::chrono::duration<double,std::milli>(now()-drawable_begin).count();
-        if(!drawable){error="Metal drawable temporarily unavailable";return false;}
-        receipt=adapter_->SubmitAndPresent(plan,output->key,drawable,error,published,profile_gpu);
-      } else receipt=adapter_->Submit(plan,error,published);
+        if(p25_deferred_admission_) {
+          receipt=adapter_->SubmitDeferred(plan,output->key,deferred_gate,error,published,profile_gpu);
+        }else {
+          id<CAMetalDrawable> drawable=nil;
+          if(!acquire_drawable(drawable,error))return false;
+          receipt=adapter_->SubmitAndPresent(plan,output->key,drawable,error,published,profile_gpu);
+        }
+      } else if(p25_deferred_admission_)receipt=adapter_->SubmitDeferred(plan,{},deferred_gate,error,published);
+      else receipt=adapter_->Submit(plan,error,published);
     }
     if(!receipt)return false;
     const auto submitted_at=now();
@@ -143,7 +170,7 @@ class Backend final:public render::FrameBackend {
       char message[1024];std::snprintf(message,sizeof(message),
         "gta4-metal-slow-submit: sequence=%llu present=%d total-ms=%.3f admission-ms=%.3f drawable-ms=%.3f validate-ms=%.3f prepare-ms=%.3f encode-ms=%.3f draws=%llu new-pipelines=%llu new-buffers=%llu new-textures=%llu upload-bytes=%llu buffer-cache-bytes=%llu buffer-evictions=%llu constant-cache-bytes=%llu constant-evictions=%llu",
         (unsigned long long)plan->sequence,int(present),submit_ms,
-        std::chrono::duration<double,std::milli>(admitted-began).count(),drawable_ms,
+        admission_ms,drawable_ms,
         t.validation_ms,t.preparation_ms,t.encoding_ms,(unsigned long long)t.draws,
         (unsigned long long)t.pipelines_created,(unsigned long long)t.buffers_created,
         (unsigned long long)t.textures_created,(unsigned long long)t.uploaded_bytes,
@@ -167,7 +194,7 @@ class Backend final:public render::FrameBackend {
         (unsigned long long)t.binding_storage_reuses,(unsigned long long)t.binding_storage_fresh,
         adapter_->Stats().host_specializations,adapter_->Stats().host_specialization_fallbacks);
       char message[1400];std::snprintf(message,sizeof(message),"gta4-metal-performance: present=%llu wait-ms=%.3f drawable-ms=%.3f validate-ms=%.3f prepare-ms=%.3f encode-ms=%.3f last-gpu-ms=%.3f commands=%llu draws=%llu new-pipelines=%llu new-buffers=%llu new-textures=%llu upload-bytes=%llu binding-calls=%llu avoided-calls=%llu resident-bytes=%zu buffer-cache-bytes=%llu buffer-cache-peak=%llu buffer-evictions=%llu gpu-allocated-bytes=%llu buffer-offset-calls=%llu constant-cache-bytes=%llu constant-evictions=%llu prepared-view-hits=%llu prepared-view-misses=%llu",
-        (unsigned long long)presentations_,std::chrono::duration<double,std::milli>(admitted-began).count(),drawable_ms,
+        (unsigned long long)presentations_,admission_ms,drawable_ms,
         t.validation_ms,t.preparation_ms,t.encoding_ms,last_gpu_ms_,(unsigned long long)t.commands,(unsigned long long)t.draws,
         (unsigned long long)t.pipelines_created,(unsigned long long)t.buffers_created,(unsigned long long)t.textures_created,
         (unsigned long long)t.uploaded_bytes,(unsigned long long)(e.state_calls+e.buffer_calls+e.texture_calls+e.sampler_calls),
@@ -184,7 +211,7 @@ class Backend final:public render::FrameBackend {
     if(sample) {
       auto& p=probe_;
       ++p.batches;p.max_pending=std::max(p.max_pending,queue_before);
-      p.total+=submit_ms;p.admission+=std::chrono::duration<double,std::milli>(admitted-began).count();
+      p.total+=submit_ms;p.admission+=admission_ms;
       p.wait+=receipt_wait_ms;p.drawable+=drawable_ms;p.validate+=timing.validation_ms;
       p.prepare+=timing.preparation_ms;p.encode+=timing.encoding_ms;p.retire+=timing.retirement_ms;
       p.begin_frame+=timing.begin_frame_ms;p.commit+=timing.commit_ms;p.finalize+=timing.finalize_ms;
@@ -380,6 +407,7 @@ class Backend final:public render::FrameBackend {
   render::BackendCapabilities caps_;
   std::string libraries_,failure_;
   uint32_t maximum_;
+  bool p25_deferred_admission_=true;
   void (*diagnostic_)(const char*)=nullptr;
   uint64_t presentations_=0;double last_gpu_ms_=0;
   uint32_t slow_submissions_=0;

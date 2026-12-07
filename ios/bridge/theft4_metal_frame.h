@@ -1,6 +1,7 @@
 #pragma once
 #include "theft4_frame_plan.h"
 #include "theft4_metal_plan.h"
+#include <functional>
 
 namespace theft4::metal {
 struct FrameTiming {
@@ -37,6 +38,12 @@ class FrameAdapter {
   Receipt SubmitAndPresent(const std::shared_ptr<const render::FramePlan>&,
                            render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
                            render::SurfaceContents* published=nullptr,bool profile_gpu=false);
+  // P25: synchronous worker-local gate, invoked after CPU validation and
+  // before resource realization. A zero target denotes a non-present batch.
+  using AdmissionGate=std::function<bool(id<CAMetalDrawable> __strong&,std::string&)>;
+  Receipt SubmitDeferred(const std::shared_ptr<const render::FramePlan>&,
+                         render::SurfaceKey,const AdmissionGate&,std::string& error,
+                         render::SurfaceContents* published=nullptr,bool profile_gpu=false);
   id<MTLTexture> Output(const render::FramePlan&,std::string& error);
   // Retrieve a defined GPU alias of a retained frame allocation. This never
   // uploads pixels or creates a new backing allocation.
@@ -54,9 +61,9 @@ class FrameAdapter {
   bool probe_enabled_=false;
   template<bool Diagnostics> Receipt SubmitFrameImpl(const std::shared_ptr<const render::FramePlan>&,
                       render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
-                      render::SurfaceContents* published,bool profile_gpu);
+                      render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate);
   Receipt SubmitFrame(const std::shared_ptr<const render::FramePlan>&,
                       render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
-                      render::SurfaceContents* published,bool profile_gpu);
+                      render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate=nullptr);
 };
 }
