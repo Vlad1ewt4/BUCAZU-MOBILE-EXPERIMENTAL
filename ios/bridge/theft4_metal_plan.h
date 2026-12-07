@@ -3,6 +3,7 @@
 #include "theft4_metal_resources.h"
 #include "theft4_metal_shader_store.h"
 #include "theft4_vector_storage_pool.h"
+#include "theft4_hot_memo.h"
 #include <map>
 #include <nlohmann/json_fwd.hpp>
 #include <unordered_map>
@@ -37,7 +38,7 @@ class PlanAdapter {
   }
   size_t RetireResources(bool bounded=false);
   static MTLPixelFormat PixelFormat(render::Format format);
-  void BeginUploadBatch() { EndUploadBatch();resources_.BeginUploadBatch();upload_batch_active_=true; }
+  void BeginUploadBatch();
   void EndUploadBatch() {
     for(size_t i=0;i<buffer_view_count_;++i)buffer_views_[buffer_view_slots_[i]]={};
     buffer_view_count_=0;upload_batch_active_=false;
@@ -116,6 +117,26 @@ class PlanAdapter {
   // the exact shader keys, and Open invalidates them before any new draws.
   const ShaderMetadata* consecutive_vertex_metadata_=nullptr;
   const ShaderMetadata* consecutive_fragment_metadata_=nullptr;
+  // P24: exact, bounded, render-worker-only memo. Full equality on every hit.
+  struct HotPipeline {
+    render::Pipeline source;
+    render::Primitive primitive=render::Primitive::Count;
+    std::shared_ptr<const Pipeline> pipeline;
+    const ShaderMetadata* vertex=nullptr;
+    const ShaderMetadata* fragment=nullptr;
+  };
+  theft4::HotMemo<HotPipeline,128,4> pipeline_memo_;
+  HotPipeline* last_hot_=nullptr;
+  struct HotSampler {
+    const render::Sampler* identity=nullptr;
+    std::weak_ptr<const render::Sampler> owner;
+    id<MTLSamplerState> sampler=nil;
+  };
+  theft4::HotMemo<HotSampler,128,4> sampler_memo_;
+  bool p24_pipeline_enabled_=true,p24_sampler_enabled_=true;
+  uint64_t p24_batches_=0,p24_pipeline_hits_=0,p24_pipeline_misses_=0;
+  uint64_t p24_sampler_hits_=0,p24_sampler_misses_=0;
+  id<MTLSamplerState> SamplerForOwner(const std::shared_ptr<const render::Sampler>&,std::string&);
   std::map<render::Sampler,id<MTLSamplerState>> samplers_;
   std::array<id<MTLTexture>,4> dummy_images_{};
   struct Prepared {std::weak_ptr<const render::Capture> owner;std::shared_ptr<const Draw> draw;uint64_t generation=0;};

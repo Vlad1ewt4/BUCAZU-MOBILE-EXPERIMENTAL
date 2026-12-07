@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <cstdlib>
 
 namespace theft4::metal {
 namespace {
@@ -57,6 +58,15 @@ ResourceVersion Version(const std::shared_ptr<const render::Bytes>& source) {
 }
 PlanAdapter::PlanAdapter(Renderer& renderer,size_t budget):diagnostics_(!theft4_retail_mode()),binding_storage_(8*1024*1024,8192,diagnostics_),
     renderer_(renderer),shaders_(renderer),resources_(renderer,budget){}
+void PlanAdapter::BeginUploadBatch() {
+  EndUploadBatch();resources_.BeginUploadBatch();upload_batch_active_=true;
+  if(diagnostics_&&++p24_batches_%120==0) {
+    std::fprintf(stderr,"gta4-metal-p24-memo: batches=%llu pipeline-enabled=%d sampler-enabled=%d pipeline-hits=%llu pipeline-misses=%llu sampler-hits=%llu sampler-misses=%llu\n",
+      (unsigned long long)p24_batches_,int(p24_pipeline_enabled_),int(p24_sampler_enabled_),
+      (unsigned long long)p24_pipeline_hits_,(unsigned long long)p24_pipeline_misses_,
+      (unsigned long long)p24_sampler_hits_,(unsigned long long)p24_sampler_misses_);
+  }
+}
 void PlanAdapter::AcquireDrawBindings(Draw& draw) {
   auto storage=binding_storage_.Acquire();
   draw.textures=std::move(storage.first);draw.samplers=std::move(storage.second);
@@ -140,6 +150,10 @@ bool PlanAdapter::Open(const std::string& libraries,std::string& error) {
   EndUploadBatch();
   consecutive_pipeline_.reset();consecutive_source_={};consecutive_primitive_=render::Primitive::Count;
   consecutive_vertex_metadata_=nullptr;consecutive_fragment_metadata_=nullptr;
+  last_hot_=nullptr;pipeline_memo_.Clear();sampler_memo_.Clear();
+  const auto enabled=[](const char* name){const auto* v=std::getenv(name);return !v||std::strcmp(v,"0")!=0;};
+  p24_pipeline_enabled_=enabled("THEFT4_P24_PIPELINE_MEMO");p24_sampler_enabled_=enabled("THEFT4_P24_SAMPLER_MEMO");
+  p24_batches_=p24_pipeline_hits_=p24_pipeline_misses_=p24_sampler_hits_=p24_sampler_misses_=0;
   pipelines_.clear();render_pipelines_.clear();prepared_.clear();images_.clear();
   if(!pipeline_cache_directory_.empty())try {
     const auto path=std::filesystem::path(pipeline_cache_directory_)/"recipes.json";
@@ -227,7 +241,23 @@ std::shared_ptr<const Pipeline> PlanAdapter::PipelineFor(const render::Pipeline&
   // Exact source equality covers all shader, specialization, vertex, attachment,
   // blend and depth/stencil fields. Hits borrow the last realized object before
   // metadata lookup or canonical-key preparation; Open invalidates the owner.
-  if(consecutive_pipeline_&&primitive==consecutive_primitive_&&source==consecutive_source_) {
+  uint64_t hot_hash=0;
+  if(p24_pipeline_enabled_) {
+    const auto matches=[&](const HotPipeline& e){return e.pipeline&&e.primitive==primitive&&e.source==source;};
+    const auto use=[&](HotPipeline* e) {
+      last_hot_=e;consecutive_vertex_metadata_=e->vertex;consecutive_fragment_metadata_=e->fragment;
+      if(diagnostics_)++p24_pipeline_hits_;error.clear();return e->pipeline;
+    };
+    if(last_hot_&&matches(*last_hot_))return use(last_hot_);
+    // The hash is only a lookup hint; it cannot change rendering correctness.
+    hot_hash=theft4::HotMemoMix(p.vertex.hash^std::rotl(p.fragment.hash,23)^uint64_t(primitive));
+    hot_hash^=theft4::HotMemoMix((uint64_t(p.vertex.specialization)<<32)|p.fragment.specialization);
+    hot_hash^=theft4::HotMemoMix((uint64_t(p.attributes.size())<<32)|(uint64_t(p.samples)<<16)|
+        (uint64_t(p.vertex.variant)<<8)|(uint64_t(p.fragment.variant)<<4)|
+        (uint64_t(p.depth_test)<<3)|(uint64_t(p.depth_write)<<2)|(uint64_t(p.stencil_test)<<1)|uint64_t(p.negative_one_to_one));
+    if(auto* hit=pipeline_memo_.Find(hot_hash,matches))return use(hit);
+    if(diagnostics_)++p24_pipeline_misses_;
+  }else if(consecutive_pipeline_&&primitive==consecutive_primitive_&&source==consecutive_source_) {
     error.clear();return consecutive_pipeline_;
   }
   if(p.vertex.variant>1||p.fragment.variant>1){error="Game shader override has not been lowered into the Metal catalog";return {};}
@@ -237,8 +267,14 @@ std::shared_ptr<const Pipeline> PlanAdapter::PipelineFor(const render::Pipeline&
   const auto* ps_meta=p.fragment.hash ? shaders_.Metadata({p.fragment.hash,p.fragment.variant==1},Stage::Fragment) : nullptr;
   if(!vs_meta||(p.fragment.hash&&!ps_meta)){error="Captured game shader is absent from the offline Metal catalog";return {};}
   const auto remember=[&](std::shared_ptr<const Pipeline> result) {
-    if(result){consecutive_source_=source;consecutive_primitive_=primitive;consecutive_pipeline_=result;
-      consecutive_vertex_metadata_=vs_meta;consecutive_fragment_metadata_=ps_meta;}
+    if(result){
+      if(p24_pipeline_enabled_) {
+        last_hot_=pipeline_memo_.Store(hot_hash,[&](HotPipeline& e){
+          e.source=source;e.primitive=primitive;e.pipeline=result;e.vertex=vs_meta;e.fragment=ps_meta;
+        });
+      }else{consecutive_source_=source;consecutive_primitive_=primitive;consecutive_pipeline_=result;}
+      consecutive_vertex_metadata_=vs_meta;consecutive_fragment_metadata_=ps_meta;
+    }
     return result;
   };
   const auto vs_specialization=vs_meta->Specialization(p.vertex.specialization);
@@ -357,6 +393,20 @@ id<MTLTexture> PlanAdapter::ImageFor(const std::shared_ptr<const render::Image>&
   entry.generation=image->source->generation;entry.conversion=image->source->conversion;entry.bytes=image->source->value.size();entry.texture=texture;
   images_.insert_or_assign(image.get(),std::move(entry));return texture;
 }
+id<MTLSamplerState> PlanAdapter::SamplerForOwner(const std::shared_ptr<const render::Sampler>& s,std::string& error) {
+  if(!s){error="Missing immutable sampler owner";return nil;}
+  if(!p24_sampler_enabled_)return SamplerFor(*s,error);
+  const auto hash=theft4::HotMemoMix(reinterpret_cast<uintptr_t>(s.get())>>4);
+  if(auto* hit=sampler_memo_.Find(hash,[&](const HotSampler& e){
+      return e.identity==s.get()&&!e.owner.owner_before(s)&&!s.owner_before(e.owner);
+    })) {
+    if(diagnostics_)++p24_sampler_hits_;error.clear();return hit->sampler;
+  }
+  if(diagnostics_)++p24_sampler_misses_;
+  auto sampler=SamplerFor(*s,error);
+  if(sampler)sampler_memo_.Store(hash,[&](HotSampler& e){e.identity=s.get();e.owner=s;e.sampler=sampler;});
+  return sampler;
+}
 id<MTLSamplerState> PlanAdapter::SamplerFor(const render::Sampler& s,std::string& error) {
   if(auto it=samplers_.find(s);it!=samplers_.end()){error.clear();return it->second;}
   const auto address=[](render::Address a) {
@@ -472,7 +522,7 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
             images[slot]=admitted_resources?AdmittedImageFor(fetch.image,error):ImageFor(fetch.image,error);
             if(!images[slot])return false;
           }
-          if(fetch.sampler){samplers[slot]=SamplerFor(*fetch.sampler,error);if(!samplers[slot])return false;}
+          if(fetch.sampler){samplers[slot]=admitted_resources?SamplerForOwner(fetch.sampler,error):SamplerFor(*fetch.sampler,error);if(!samplers[slot])return false;}
           initialized|=1u<<slot;
         }
         if(binding.kind==FetchKind::Sampler) {
