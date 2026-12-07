@@ -205,12 +205,10 @@ struct FrameAdapter::Impl {
     if(!stencil){error="Metal rejected the sampled stencil alias";return nil;}
     entry.sampled_views.emplace(view,stencil);if(diagnostics)++stats.view_creates;return stencil;
   }
-  id<MTLTexture> SampledView(const render::SampledSurfaceView& view,std::string& error) {
-    auto it=surfaces.find(view.surface);
-    if(it==surfaces.end()||it->second.owner.expired()||it->second.external) {
-      error="Missing retained sampleable Metal allocation";return nil;
-    }
-    auto& entry=it->second;
+  // P40: callers that already resolved the allocation reuse the validated
+  // Entry instead of repeating the ordered surfaces-map lookup.
+  id<MTLTexture> SampledView(Entry& entry,const render::SampledSurfaceView& view,std::string& error) {
+    if(entry.external) {error="Missing retained sampleable Metal allocation";return nil;}
     auto format=PlanAdapter::PixelFormat(view.format==render::Format::Invalid ? entry.descriptor.format : view.format);
     if(view.aspect==render::Aspect::Stencil&&format==MTLPixelFormatDepth32Float_Stencil8)format=MTLPixelFormatX32_Stencil8;
     const std::array identity{render::Swizzle::Red,render::Swizzle::Green,render::Swizzle::Blue,render::Swizzle::Alpha};
@@ -259,6 +257,13 @@ struct FrameAdapter::Impl {
     }
     if(!texture){error="Metal rejected the sampled mip/layer/format alias";return nil;}
     entry.sampled_ranges.emplace(view,texture);if(diagnostics)++stats.view_creates;return texture;
+  }
+  id<MTLTexture> SampledView(const render::SampledSurfaceView& view,std::string& error) {
+    auto it=surfaces.find(view.surface);
+    if(it==surfaces.end()||it->second.owner.expired()) {
+      error="Missing retained sampleable Metal allocation";return nil;
+    }
+    return SampledView(it->second,view,error);
   }
   std::shared_ptr<const Pipeline> HostPipeline(render::HostProgram program,const render::Pipeline& fixed,
       std::array<uint32_t,8> specialization,bool specialize,std::string& error) {
@@ -645,7 +650,9 @@ id<MTLTexture> FrameAdapter::SampledTexture(const render::FramePlan& plan,
      it->second.descriptor!=**declaration) {
     error="Sampled Metal allocation declaration changed identity";return nil;
   }
-  auto texture=impl_->SampledView(view,error);if(texture)error.clear();return texture;
+  // P40: `it` is already the exact allocation validated above. Reuse it
+  // rather than searching `surfaces` for the same SurfaceKey a second time.
+  auto texture=impl_->SampledView(it->second,view,error);if(texture)error.clear();return texture;
 }
 size_t FrameAdapter::RetireResources(bool bounded) {
   size_t retired=impl_->draws.RetireResources(bounded);
