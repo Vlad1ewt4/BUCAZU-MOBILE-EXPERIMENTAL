@@ -5,6 +5,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <filesystem>
@@ -83,6 +85,10 @@ struct Renderer::Impl {
   const ClearPipeline* PrepareClear(const ClearKey&,std::string&);
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = nil;
+  const bool p26_fused_bindings=[] {
+    const auto* setting=std::getenv("THEFT4_P26_FUSED_BINDINGS");
+    return !setting||std::strcmp(setting,"0")!=0;
+  }();
   dispatch_semaphore_t slots;
   explicit Impl(NSUInteger maximum) : slots(dispatch_semaphore_create(long(maximum))) {
     queue = [device newCommandQueue]; queue.label = @"Theft4 Direct Metal";
@@ -221,6 +227,7 @@ struct Frame::Impl {
 };
 Renderer::Renderer(NSUInteger maximum) {
   if (maximum >= 1 && maximum <= 3) impl_ = std::make_shared<Impl>(maximum);
+  if(impl_&&!theft4_retail_mode())std::fprintf(stderr,"gta4-metal-p26: fused-bindings=%d\n",int(impl_->p26_fused_bindings));
 }
 Renderer::~Renderer() = default;
 bool Renderer::Ready() const { return impl_ && impl_->device && impl_->queue; }
@@ -571,6 +578,13 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
       return Error(error, "Invalid Metal vertex stream range");
   }
   uint32_t texture_masks[2]{}, sampler_masks[2]{};
+  // P26: gather validated bindings and dirty masks in the same traversal.
+  // No driver state is changed until admission of the entire draw succeeds.
+  const bool fused=impl_->renderer->p26_fused_bindings;
+  id<MTLTexture> __unsafe_unretained fused_textures[2][31]{};
+  id<MTLSamplerState> __unsafe_unretained fused_samplers[2][16]{};
+  uint32_t dirty_textures[2]{},dirty_samplers[2]{};
+  const auto& prior=impl_->state;
   for (const auto& b : d.textures) {
     const unsigned s = b.stage == Stage::Vertex ? 0 : 1;
     const auto& abi = s ? p.fragment : p.vertex;
@@ -581,6 +595,11 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
     if(traits.framebuffer_only||traits.type!=abi.texture_types[b.index])
       return Error(error, "Invalid Metal texture binding");
     texture_masks[s] |= 1u << b.index;
+    if(fused) {
+      fused_textures[s][b.index]=b.texture;
+      const auto& previous=s?prior.fragment_textures:prior.vertex_textures;
+      if(previous[b.index]!=(__bridge const void*)b.texture)dirty_textures[s]|=1u<<b.index;
+    }
   }
   for (const auto& b : d.samplers) {
     const unsigned s = b.stage == Stage::Vertex ? 0 : 1;
@@ -588,6 +607,11 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
     if ((b.stage!=Stage::Vertex&&b.stage!=Stage::Fragment) || b.index >= 16 || !b.sampler || !(abi.samplers & (1u << b.index)) ||
         (sampler_masks[s] & (1u << b.index))) return Error(error, "Invalid Metal sampler binding");
     sampler_masks[s] |= 1u << b.index;
+    if(fused) {
+      fused_samplers[s][b.index]=b.sampler;
+      const auto& previous=s?prior.fragment_samplers:prior.vertex_samplers;
+      if(previous[b.index]!=(__bridge const void*)b.sampler)dirty_samplers[s]|=1u<<b.index;
+    }
   }
   if (texture_masks[0] != p.vertex.textures || texture_masks[1] != p.fragment.textures ||
       sampler_masks[0] != p.vertex.samplers || sampler_masks[1] != p.fragment.samplers)
@@ -633,9 +657,53 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
   }
   for(NSUInteger slot=0;slot<kGameVertexStreamCount;++slot)if(p.vertex_streams&(1u<<slot))
     buffer(Stage::Vertex,slot+8,d.vertices[slot]);
-  // Batch each changed stage range in one driver call. The draw still owns
-  // and validates every texture/sampler; unused holes are explicitly nil.
-  for(Stage stage:{Stage::Vertex,Stage::Fragment}) {
+  if(fused) {
+    // Keep untouched slots across shader switches. Each range includes only
+    // bindings present in this draw, so no unused hole is reset to nil.
+    // A single dirty binding uses the scalar Metal API. All objects remain
+    // strongly owned by d until Metal has encoded this draw.
+    const auto runs=[](uint32_t dirty,uint32_t active,auto&& apply) {
+      while(dirty) {
+        const unsigned first=std::countr_zero(dirty);
+        unsigned end=first;
+        while(end<30&&(active&(1u<<(end+1))))++end;
+        const uint32_t run=dirty&((1u<<(end+1))-1u);
+        const unsigned last=31u-std::countl_zero(run);
+        apply(first,last);
+        dirty&=~run;
+      }
+    };
+    for(unsigned s=0;s<2;++s) {
+      auto& old_textures=s?cached.fragment_textures:cached.vertex_textures;
+      auto& old_samplers=s?cached.fragment_samplers:cached.vertex_samplers;
+      if constexpr(Diagnostics)stats.avoided_calls+=
+          std::popcount(texture_masks[s]&~dirty_textures[s])+std::popcount(sampler_masks[s]&~dirty_samplers[s]);
+      runs(dirty_textures[s],texture_masks[s],[&](unsigned first,unsigned last) {
+        if(first==last) {
+          if(s)[e setFragmentTexture:fused_textures[s][first] atIndex:first];
+          else [e setVertexTexture:fused_textures[s][first] atIndex:first];
+        }else {
+          const auto range=NSMakeRange(first,last-first+1);
+          if(s)[e setFragmentTextures:fused_textures[s]+first withRange:range];
+          else [e setVertexTextures:fused_textures[s]+first withRange:range];
+        }
+        for(unsigned i=first;i<=last;++i)old_textures[i]=(__bridge const void*)fused_textures[s][i];
+        if constexpr(Diagnostics)++stats.texture_calls;
+      });
+      runs(dirty_samplers[s],sampler_masks[s],[&](unsigned first,unsigned last) {
+        if(first==last) {
+          if(s)[e setFragmentSamplerState:fused_samplers[s][first] atIndex:first];
+          else [e setVertexSamplerState:fused_samplers[s][first] atIndex:first];
+        }else {
+          const auto range=NSMakeRange(first,last-first+1);
+          if(s)[e setFragmentSamplerStates:fused_samplers[s]+first withRange:range];
+          else [e setVertexSamplerStates:fused_samplers[s]+first withRange:range];
+        }
+        for(unsigned i=first;i<=last;++i)old_samplers[i]=(__bridge const void*)fused_samplers[s][i];
+        if constexpr(Diagnostics)++stats.sampler_calls;
+      });
+    }
+  }else for(Stage stage:{Stage::Vertex,Stage::Fragment}) {
     id<MTLTexture> __unsafe_unretained textures[31]={};
     auto& previous=stage==Stage::Vertex?cached.vertex_textures:cached.fragment_textures;
     NSUInteger first_changed=31,last_changed=0;
