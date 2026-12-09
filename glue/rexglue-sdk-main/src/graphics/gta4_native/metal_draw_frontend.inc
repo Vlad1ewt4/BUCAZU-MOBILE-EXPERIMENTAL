@@ -580,9 +580,10 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
       const auto& owner=PrepareNativeMetalIndexPayload(resource.get(),index32);
       if(!owner)return reject("Metal rectangle index conversion failed");
       const auto& host=owner->value;
-      for(uint32_t i=0;i<count;++i) {
-        if(index32)std::memcpy(&selected[i],host.data()+(size_t(start_index)+i)*4,4);
-        else {uint16_t value;std::memcpy(&value,host.data()+(size_t(start_index)+i)*2,2);selected[i]=value;}
+      if(index32) {
+        if(count)std::memcpy(selected.data(),host.data()+size_t(start_index)*4,size_t(count)*sizeof(uint32_t));
+      } else for(uint32_t i=0;i<count;++i) {
+        uint16_t value;std::memcpy(&value,host.data()+(size_t(start_index)+i)*2,2);selected[i]=value;
       }
     } else {
       if(uint64_t(first)+count>uint64_t(UINT32_MAX)+1)return reject("Metal rectangle first vertex overflow");
@@ -639,8 +640,11 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
         bytes=found->second.owner;found->second.used=next_native_metal_sequence_;native_metal_frame_->buffers.Touch(found);
       } else {
         std::vector<uint32_t> input(count),expanded;
-        for(uint32_t i=0;i<count;++i)if(index32)std::memcpy(&input[i],selected.data()+i*4,4);
-          else {uint16_t v;std::memcpy(&v,selected.data()+i*2,2);input[i]=v;}
+        if(index32) {
+          if(count)std::memcpy(input.data(),selected.data(),size_t(count)*sizeof(uint32_t));
+        } else for(uint32_t i=0;i<count;++i) {
+          uint16_t v;std::memcpy(&v,selected.data()+i*2,2);input[i]=v;
+        }
         r::Primitive topology;
         if(!r::ExpandGuestIndices(primitive,input,restart,marker,topology,expanded,error))return false;
         if(expanded.empty()){output={};error.clear();return true;}
