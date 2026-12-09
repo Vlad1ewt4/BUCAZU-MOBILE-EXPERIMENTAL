@@ -19,6 +19,9 @@
 #include <thread>
 #include <unordered_set>
 #include <unordered_map>
+#if defined(__APPLE__)
+#include <sys/stat.h>
+#endif
 
 namespace theft4::astc {
 namespace {
@@ -296,15 +299,30 @@ size_t RuntimeCacheMaxPayload() { return P30StreamCacheEnabled()?1024u*1024u:256
 
 struct RuntimeCacheStamp {
   uintmax_t size = 0;
+#if defined(__APPLE__)
+  uint64_t device = 0, inode = 0;
+  int64_t mtime_sec = 0, mtime_nsec = 0, ctime_sec = 0, ctime_nsec = 0;
+#else
   std::filesystem::file_time_type modified{};
+#endif
   bool operator==(const RuntimeCacheStamp&) const = default;
 };
 bool ReadRuntimeStamp(const std::filesystem::path& path, RuntimeCacheStamp& stamp) {
+#if defined(__APPLE__)
+  struct stat info{};
+  if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) return false;
+  stamp.size = uintmax_t(info.st_size);
+  stamp.device = uint64_t(info.st_dev); stamp.inode = uint64_t(info.st_ino);
+  stamp.mtime_sec = info.st_mtimespec.tv_sec; stamp.mtime_nsec = info.st_mtimespec.tv_nsec;
+  stamp.ctime_sec = info.st_ctimespec.tv_sec; stamp.ctime_nsec = info.st_ctimespec.tv_nsec;
+  return true;
+#else
   std::error_code ec;
   stamp.size = std::filesystem::file_size(path, ec);
   if (ec) return false;
   stamp.modified = std::filesystem::last_write_time(path, ec);
   return !ec;
+#endif
 }
 auto MipIdentity(const Mip& m) {
   return std::tie(m.level, m.width, m.height, m.depth, m.base_array_layer,
