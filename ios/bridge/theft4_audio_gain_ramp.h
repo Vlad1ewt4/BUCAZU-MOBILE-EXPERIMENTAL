@@ -37,10 +37,20 @@ inline void MixGainRamp(uint8_t* destination, const uint8_t* source,
   const auto step = LoadBigEndianFloat4(gain_step);
   auto gain0 = LoadBigEndianFloat4(initial_gain);
   if (constant_fast && P33ConstantGainEligible(gain0, step)) {
-    for (size_t offset = 0; offset < 1024; offset += 16) {
-      const auto out = vaddq_f32(vmulq_f32(LoadBigEndianFloat4(source + offset), gain0),
-                                 LoadBigEndianFloat4(destination + offset));
-      StoreBigEndianFloat4(destination + offset, out);
+    // P62: four independent SIMD accumulations per iteration. Group
+    // contiguous loads/stores into 64 bytes; keep the original non-FMA
+    // multiply/add, endian conversion and P33's byte-validation gate.
+    for(size_t offset=0;offset<1024;offset+=64) {
+      const auto src=vld1q_u8_x4(source+offset);
+      auto dst=vld1q_u8_x4(destination+offset);
+#pragma clang loop unroll(full)
+      for(unsigned i=0;i<4;++i) {
+        const auto s=vreinterpretq_f32_u8(vrev32q_u8(src.val[i]));
+        const auto d=vreinterpretq_f32_u8(vrev32q_u8(dst.val[i]));
+        const auto out=vaddq_f32(vmulq_f32(s,gain0),d);
+        dst.val[i]=vrev32q_u8(vreinterpretq_u8_f32(out));
+      }
+      vst1q_u8_x4(destination+offset,dst);
     }
     return;
   }
