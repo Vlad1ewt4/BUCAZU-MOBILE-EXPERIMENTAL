@@ -108,12 +108,16 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
           const char* root=std::getenv("THEFT4_ASTC_PREPARATION_ROOT");
           theft4::astc::BackendPolicy policy{caps.bc_textures,astc,caps.astc_textures,true,root?std::filesystem::path(root):std::filesystem::path()};
           const uint64_t astc_begin=capture?light::Tick():0;
-          const bool prepared_ok=theft4::astc::PrepareForBackend(input,policy,prepared,&error);
+          static const bool p47_borrow=[] {
+            const char* v=std::getenv("THEFT4_P47_ASTC_LEASE");
+            return !v||std::strcmp(v,"0")!=0;
+          }();
+          const bool prepared_ok=theft4::astc::PrepareForBackend(input,policy,prepared,&error,p47_borrow);
           if(capture){
             capture->sample.value[light::MetalAstcTicks]+=light::Tick()-astc_begin;
             count(light::MetalAstcCalls);
             if(prepared_ok){
-              if(prepared.converted.runtime_cache_hit)count(light::MetalAstcRuntimeHits);
+              if(prepared.RuntimeHit())count(light::MetalAstcRuntimeHits);
               else if(prepared.outcome==theft4::astc::PreparationOutcome::AstcCacheHit)count(light::MetalAstcDiskHits);
               if(prepared.outcome==theft4::astc::PreparationOutcome::AstcEncoded)count(light::MetalAstcEncoded);
             }
@@ -121,8 +125,8 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
           if(!prepared_ok)return false;
           if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc) {
             format=prepared.storage==theft4::astc::PayloadStorage::Astc4x4?VK_FORMAT_ASTC_4x4_UNORM_BLOCK:VK_FORMAT_R8G8B8A8_UNORM;
-            payload=prepared.converted.payload;mips.clear();
-            for(const auto& m:prepared.converted.mips)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
+            payload=prepared.Converted().payload;mips.clear();
+            for(const auto& m:prepared.Converted().mips)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
                 m.layer_count,m.buffer_row_length,m.buffer_image_height,m.payload_offset,m.payload_size});
           }
         }
@@ -157,7 +161,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
           bytes->generation=++next_native_metal_allocation_;
           bytes->conversion=conversion;
 #ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
-          if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc)
+          if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc&&!prepared.borrowed)
             bytes->value=std::move(prepared.converted.payload);
           else
 #endif
