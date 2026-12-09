@@ -45,6 +45,7 @@ static auto Key(const Input& input) {
 }
 static auto Write(const Input& input) {
   const auto& [fixed,target,command,state,caps]=input;
+  const auto shared_semantics = Key(input);
 #include "metal-shared-writer.inc"
 }
 struct Payload {std::vector<uint8_t> value;};
