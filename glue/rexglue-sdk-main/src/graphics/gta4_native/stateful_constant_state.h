@@ -136,6 +136,10 @@ struct ConstantStateVersion {
   // State bytes and token are immutable once the version is published.
   mutable std::shared_ptr<const ConstantStateVersion> parent;
   mutable std::shared_ptr<const std::vector<uint8_t>> materialized;
+  // P58: immutable coverage of validated deltas in a <=4096-byte bank.
+  // Synthetic/external versions default to the original validation path.
+  std::array<uint64_t,4> changed_registers{};
+  bool changed_registers_valid=false;
 };
 
 enum class ConstantApplyStatus : uint8_t {
@@ -230,6 +234,19 @@ class AuthoritativeConstantState {
       }
     }
     next->delta = std::move(changed_delta);
+    if(!next->delta.complete_snapshot&&next->byte_size<=4096&&
+       ValidateConstantPayloadDelta(next->delta,next->byte_size)) {
+      for(const auto& range:next->delta.ranges) {
+        const size_t first=range.destination_offset/16;
+        const size_t last=(size_t(range.destination_offset)+range.byte_count-1)/16;
+        for(size_t word=first/64;word<=last/64;++word) {
+          const size_t lo=word==first/64?first%64:0;
+          const size_t hi=word==last/64?last%64:63;
+          next->changed_registers[word]|=(~uint64_t(0)<<lo)&(~uint64_t(0)>>(63-hi));
+        }
+      }
+      next->changed_registers_valid=true;
+    }
     if (!next->delta.complete_snapshot) {
       next->parent = current_;
       next->deferred_ancestor_count = current_ ? (current_->materialized ? 1 : current_->deferred_ancestor_count + 1) : 0;

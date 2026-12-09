@@ -161,8 +161,16 @@ inline bool CanReuseConstantProjection(const ConstantStateVersion* previous,
   if (!previous || !current || previous->byte_size != current->byte_size) return false;
   for (unsigned depth = 0; depth <= 8; ++depth) {
     if (current == previous) return true;
-    if (!current || current->delta.complete_snapshot || !current->parent ||
-        !ValidateConstantPayloadDelta(current->delta, current->byte_size)) return false;
+    if (!current || current->delta.complete_snapshot || !current->parent) return false;
+    // P58: each authoritative version records its immutable dirty-register
+    // mask once; repeated projections need only four exact bit intersections.
+    if(current->changed_registers_valid) {
+      for(size_t i=0;i<mask.size();++i)
+        if(current->changed_registers[i]&mask[i])return false;
+      current=current->parent.get();
+      continue;
+    }
+    if(!ValidateConstantPayloadDelta(current->delta,current->byte_size))return false;
     for (const auto& r : current->delta.ranges) {
       // P56: test the affected register interval in at most four word
       // intersections instead of checking up to 256 individual registers.
