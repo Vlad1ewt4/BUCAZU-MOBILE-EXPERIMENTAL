@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -62,11 +63,15 @@ struct BackendPayload {
   Prepared converted;
   uint64_t elapsed_ms = 0;
   std::string fallback_reason;
+  // Only the opt-in Metal caller borrows immutable runtime-cache storage.
+  std::shared_ptr<const Prepared> borrowed;
+  const Prepared& Converted() const { return borrowed ? *borrowed : converted; }
+  bool RuntimeHit() const { return bool(borrowed) || converted.runtime_cache_hit; }
 };
 // Transactional: failure leaves the preceding payload untouched. BC-supported
 // devices with preparation disabled reuse their source without conversion or I/O.
 bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
-                       BackendPayload& output, std::string* error);
+                       BackendPayload& output, std::string* error, bool borrow_runtime = false);
 const char* OutcomeName(PreparationOutcome outcome);
 
 std::string TextureCacheKey(const Input& input);

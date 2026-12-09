@@ -345,7 +345,7 @@ void EraseRuntimeEntry(RuntimeIterator it) {
   runtime_cache.erase(it);
 }
 bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
-                      Prepared* output) {
+                      Prepared* output, std::shared_ptr<const Prepared>* borrowed = nullptr) {
   std::shared_ptr<const Prepared> snapshot;
   {
     std::lock_guard lock(runtime_cache_mutex);
@@ -358,6 +358,7 @@ bool ReadRuntimeCache(const std::filesystem::path& path, const Input& input,
     }
     if(!output)return true;
     runtime_cache.splice(runtime_cache.begin(),runtime_cache,it);
+    if(borrowed) { *borrowed=it->prepared; return true; }
     if(!P30StreamCacheEnabled()) {
       *output=*it->prepared;output->runtime_cache_hit=true;return true;
     }
@@ -550,7 +551,8 @@ bool DecodeToRgba8(const Input& input, Prepared& output, std::string* error) {
 }
 
 static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& preparation_root,
-                               Prepared& output, std::string* error, bool runtime) {
+                               Prepared& output, std::string* error, bool runtime,
+                               std::shared_ptr<const Prepared>* borrowed = nullptr) {
   if (!ValidInput(input, error)) return false;
   for (const Mip& mip : input.mips) {
     if (mip.depth != 1) {
@@ -570,7 +572,7 @@ static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& 
       runtime_payload_size += size_t(bytes);
     }
   }
-  if (runtime && ReadRuntimeCache(path, input, &output)) return true;
+  if (runtime && ReadRuntimeCache(path, input, &output, borrowed)) return true;
   RuntimeCacheStamp before, after;
   const bool stamped = runtime && ReadRuntimeStamp(path, before);
   if (ReadCache(path, input, output)) {
@@ -660,7 +662,7 @@ bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation
 }
 
 bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
-                       BackendPayload& output, std::string* error) {
+                       BackendPayload& output, std::string* error, bool borrow_runtime) {
   BackendPayload candidate;
   if (policy.source_bc_supported && !policy.astc_enabled) {
     output = std::move(candidate);
@@ -671,10 +673,11 @@ bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
   std::string preparation_error;
   const bool use_astc = policy.astc_enabled && policy.astc_supported &&
       !policy.preparation_root.empty() &&
-      PrepareAstc4x4Impl(input, policy.preparation_root, candidate.converted, &preparation_error, true);
+      PrepareAstc4x4Impl(input, policy.preparation_root, candidate.converted, &preparation_error, true,
+                          borrow_runtime ? &candidate.borrowed : nullptr);
   if (use_astc) {
     candidate.storage = PayloadStorage::Astc4x4;
-    candidate.outcome = candidate.converted.cache_hit ? PreparationOutcome::AstcCacheHit
+    candidate.outcome = candidate.Converted().cache_hit ? PreparationOutcome::AstcCacheHit
                                                    : PreparationOutcome::AstcEncoded;
   } else {
     if (!policy.rgba8_supported) {
