@@ -1,4 +1,8 @@
 #include "gta4_init.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <time.h>
+#endif
 
 DEFINE_REX_FUNC(sub_8217EF48) {
 	REX_FUNC_PROLOGUE();
@@ -43458,6 +43462,14 @@ loc_82191358:
 
 DEFINE_REX_FUNC(sub_82191360) {
 	REX_FUNC_PROLOGUE();
+#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__)
+	// No guest state or completion is fabricated. Only the retry delay changes.
+	static const bool p43_backoff = [] {
+		const char* v = std::getenv("THEFT4_P43_AUDIO_BARRIER");
+		return !v || v[0] != '0' || v[1] != '\0';
+	}();
+	uint32_t p43_polls = 0;
+#endif
 	// lwz r11,304(r3)
 	ctx.r11.u64 = REX_LOAD_U32(ctx.r3.u32 + 304);
 	// cmpwi cr6,r11,0
@@ -43584,8 +43596,14 @@ loc_8219143C:
 	ctx.cr6.compare<int64_t>(ctx.r10.s64, ctx.r11.s64, ctx.xer);
 	// beq cr6,0x82191458
 	if (ctx.cr6.eq) goto loc_82191458;
-	// db16cyc 
-	REX_DB16CYC();
+	// db16cyc
+#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__)
+	if (p43_backoff && (++p43_polls & 63u) == 0) {
+		const timespec delay{0, 20000};
+		nanosleep(&delay, nullptr);
+	} else
+#endif
+	{ REX_DB16CYC(); }
 	// ld r11,0(r4)
 	ctx.r11.u64 = REX_LOAD_U64(ctx.r4.u32 + 0);
 	// cmpdi cr6,r11,0
