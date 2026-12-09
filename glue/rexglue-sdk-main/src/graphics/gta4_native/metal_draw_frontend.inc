@@ -328,6 +328,8 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
   cpu_key.ccw_stencil_pass=fixed.ccw_stencil_pass;cpu_key.ccw_stencil_function=fixed.ccw_stencil_function;
   auto& draw=capture->draw;
   const NativeMetalFrameState::PipelineTemplate* pipeline_template=nullptr;
+  std::array<bool,kVertexStreamCount> required_streams{};
+  bool required_streams_ready=false;
   if(auto found=native_metal_frame_->pipelines.find(cpu_key);found!=native_metal_frame_->pipelines.end()) {
     native_metal_frame_->pipelines.Touch(found);
     const auto& p=found->second;draw.pipeline=p.pipeline;draw.primitive=p.primitive;
@@ -343,10 +345,10 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     if(native_metal_frame_->pipelines.size()>=4096) {
       native_metal_frame_->pipelines.EvictOldest();
     }
-    std::array<bool,kVertexStreamCount> required{};
     std::array<std::shared_ptr<const NativeMetalVertexConversion>,kVertexStreamCount> vertex_conversions{};
-    if(!GetRequiredVertexStreams(state,required))return reject("Metal required vertex streams unavailable");
-    for(uint32_t stream=0;stream<kVertexStreamCount;++stream)if(required[stream]) {
+    if(!GetRequiredVertexStreams(state,required_streams))return reject("Metal required vertex streams unavailable");
+    required_streams_ready=true;
+    for(uint32_t stream=0;stream<kVertexStreamCount;++stream)if(required_streams[stream]) {
       auto plan=BuildNativeMetalVertexConversionPlan(*state.vertex_declaration_resource,
           *state.vertex_shader_resource,stream,up_stride?up_stride:state.vertex_streams[stream].stride,
           GetVertexElement16BitComponentCount,ConvertVertexUsageToLocation);
@@ -548,9 +550,8 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     }
     draw.vertices[0]={bytes,0,bytes->value.size()};
   } else {
-    std::array<bool,kVertexStreamCount> streams{};
-    if(!GetRequiredVertexStreams(state,streams))return reject("Metal required vertex streams unavailable");
-    for(uint32_t stream=0;stream<kVertexStreamCount;++stream)if(streams[stream]) {
+    if(!required_streams_ready&&!GetRequiredVertexStreams(state,required_streams))return reject("Metal required vertex streams unavailable");
+    for(uint32_t stream=0;stream<kVertexStreamCount;++stream)if(required_streams[stream]) {
       const auto& resource=command.vertex_buffers[stream];const auto& binding=state.vertex_streams[stream];
       if(!resource)return reject("Metal converted vertex source missing");
       const auto& conversion=pipeline_template->vertex_conversions[stream];
