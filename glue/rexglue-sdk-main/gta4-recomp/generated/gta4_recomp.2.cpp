@@ -49983,14 +49983,12 @@ loc_82193FB0:
 	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
 	// beq cr6,0x82193fd8
 	if (ctx.cr6.eq) goto loc_82193FD8;
-loc_82193FC8:
-	// dcbf r11,r9
-	// addi r11,r11,128
-	ctx.r11.s64 = ctx.r11.s64 + 128;
-	// cmplw cr6,r11,r10
+	// P61: the generated dcbf above has no host-side operation. r10 is
+	// masked to 0x1F00, r11 starts at zero, and the zero case branches
+	// around this block. Compute the exact final 128-byte iteration value
+	// and CR6 flags without repeatedly executing the empty cache loop.
+	ctx.r11.u64 = (uint64_t(ctx.r10.u32) + 127u) & ~uint64_t(127u);
 	ctx.cr6.compare<uint32_t>(ctx.r11.u32, ctx.r10.u32, ctx.xer);
-	// blt cr6,0x82193fc8
-	if (ctx.cr6.lt) goto loc_82193FC8;
 loc_82193FD8:
 	// addi r6,r6,-1
 	ctx.r6.s64 = ctx.r6.s64 + -1;
