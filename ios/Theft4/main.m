@@ -496,6 +496,8 @@ static BOOL Theft4InstallSaveExport(NSURL *selected, NSURL *support, NSURL *docu
     dispatch_queue_t _publicationCaptureQueue;
     NSURL *_publicationCaptureURL;
     uint64_t _publicationCaptureCursor; // accessed only on _publicationCaptureQueue
+    uint64_t _gpuCaptureCursor;
+    NSLayoutConstraint *_gpuHudWidth;
     NSMutableString *_thermalCaptureRows; // export queue owns this after start
     NSInteger _lastCaptureThermalState;
     NSInteger _lastCaptureLowPower;
@@ -1005,10 +1007,11 @@ static void bootEvent(void *context, const char *event) {
     _fpsLabel.hidden = YES;
     _fpsLabel.accessibilityIdentifier = @"game.fps";
     [self.view addSubview:_fpsLabel];
+    _gpuHudWidth=[_fpsLabel.widthAnchor constraintEqualToConstant:92];
     [NSLayoutConstraint activateConstraints:@[
         [_fpsLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:10],
         [_fpsLabel.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-10],
-        [_fpsLabel.widthAnchor constraintEqualToConstant:92],
+        _gpuHudWidth,
         [_fpsLabel.heightAnchor constraintEqualToConstant:32]
     ]];
     _cpuUsageView = [Theft4CPUUsageView new];
@@ -2069,7 +2072,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         forKey:@"Theft4AnisotropicFiltering"];
     [NSUserDefaults.standardUserDefaults setBool:_enhancedOutput.on
         forKey:@"Theft4EnhancedOutput1080p"];
-    _fpsLabel.hidden = !_gamePresentation || _launcherDuringGame || !_showFPS.on;
+    _fpsLabel.hidden = !_gamePresentation || _launcherDuringGame || (!_showFPS.on && !_bringupOverlay.showGPU.on);
     [NSUserDefaults.standardUserDefaults setBool:_showFrameTime.on forKey:@"Theft4ShowFrameTime"];
     [self updateFrameTimeHUD];
     _touchControls.active = _gamePresentation && !_launcherDuringGame && _showControls.on;
@@ -2519,7 +2522,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _fpsLastFrames = theft4_frame_counter_published_frames();
     _fpsLastTime = CACurrentMediaTime();
     _fpsLabel.text = @"--.- FPS";
-    _fpsLabel.hidden = !_showFPS.on;
+    _fpsLabel.hidden = !_showFPS.on && !_bringupOverlay.showGPU.on;
     // The System switch records publication times with low overhead. The
     // sampled CPU/GPU pass profiler is requested separately by double-tap.
     _touchControls.active = _showControls.on &&
@@ -2589,7 +2592,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _bringupOverlay.hidden = YES;
     _bringupOverlay.alpha = 0.0;
     [_bringupOverlay setActive:NO];
-    _fpsLabel.hidden = !_showFPS.on;
+    _fpsLabel.hidden = !_showFPS.on && !_bringupOverlay.showGPU.on;
     _touchControls.active = _sceneActive && _showControls.on;
     [self updateFrameTimeHUD];
     [self record:@"ui.resume_from_launcher"];
@@ -2598,7 +2601,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 - (void)updateFrameTimeHUD {
     const BOOL sampleFPS = _gamePresentation && !_launcherDuringGame && _sceneActive && _showFPS.on;
     theft4_frame_counter_set_enabled(sampleFPS);
-    const BOOL needsTimer = sampleFPS || _publicationCaptureActive;
+    const BOOL showGPU = _gamePresentation && !_launcherDuringGame && _sceneActive && _bringupOverlay.showGPU.on;
+    _fpsLabel.hidden = !(sampleFPS || showGPU);
+    _gpuHudWidth.constant = showGPU ? 210 : 92;
+    const BOOL needsTimer = sampleFPS || showGPU || _publicationCaptureActive;
     if (needsTimer && !_fpsTimer) {
         _fpsLastFrames = theft4_frame_counter_published_frames();
         _fpsLastTime = CACurrentMediaTime();
@@ -2612,7 +2618,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [_cpuUsageView setMonitoringActive:(_gamePresentation && !_launcherDuringGame && _sceneActive && _showCPUUsage.on)];
     BOOL visible = _gamePresentation && !_launcherDuringGame && _sceneActive && _showFrameTime.on;
     _frameTimeView.hidden = !visible;
-    _frameTimeTop.constant = _showFPS.on ? 52 : 10;
+    _frameTimeTop.constant = (_showFPS.on || _bringupOverlay.showGPU.on) ? 52 : 10;
     theft4_frame_time_set_enabled(visible);
     if (!visible) {
         [_frameTimeTimer invalidate];
@@ -2836,12 +2842,32 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)drainPublicationCapture {
     if (!_publicationCaptureActive || !_publicationCaptureQueue) return;
+    const uint64_t gpuCutoff=(uint64_t)(CACurrentMediaTime()*1e9);
     dispatch_async(_publicationCaptureQueue, ^{
         [self flushRuntimeCallers];
         [self collectThermalContext];
         theft4_publication_sample samples[256];
         NSMutableString *text = [_thermalCaptureRows mutableCopy];
         [_thermalCaptureRows setString:@""];
+        if(theft4_gpu_monitor_enabled()) {
+            theft4_gpu_sample gpu[128];
+            uint64_t gpuLostTotal=0;
+            for(unsigned batch=0;batch<128;++batch) {
+                uint64_t lost=0;
+                const uint32_t n=theft4_gpu_monitor_read(&self->_gpuCaptureCursor,gpu,128,gpuCutoff,&lost);
+                gpuLostTotal+=lost;
+                for(uint32_t i=0;i<n;++i) {
+                    const theft4_gpu_sample *g=&gpu[i];
+                    [text appendFormat:@"gpu,%llu,%llu,,batches=%llu invalid=%llu commands=%llu gpu_work_ms=%.3f cpu_submit_ms=%.3f receipt_wait_ms=%.3f drawable_ms=%.3f\n",
+                        (unsigned long long)g->sequence,(unsigned long long)g->monotonic_ns,
+                        (unsigned long long)g->batches,(unsigned long long)g->invalid,
+                        (unsigned long long)g->commands,g->gpu_ms,g->submit_ms,g->wait_ms,g->drawable_ms];
+                }
+                if(n<128)break;
+            }
+            [text appendFormat:@"gpu_status,,,,ring_lost=%llu contention_dropped_total=%llu\n",
+                (unsigned long long)gpuLostTotal,(unsigned long long)theft4_gpu_monitor_dropped()];
+        }
         uint64_t lost = 0;
         uint64_t lostTotal = 0;
         for (unsigned batch = 0; batch < 64; ++batch) {
@@ -2912,6 +2938,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [NSString stringWithFormat:@"publication-trace-%@-%@.csv", [formatter stringFromDate:NSDate.date],
             [NSUUID.UUID.UUIDString substringToIndex:8]]];
     NSString *header = [NSString stringWithFormat:@"# build%@: runtime_wait_fixes=%d; direct_guest_clock=%d; publication timestamps, not scanout or GPU durations; thermal state 0=nominal 1=fair 2=serious 3=critical, sampled every second\nkind,frame,monotonic_ns,lost_count,note\nstatus,,,,collecting\n", NSBundle.mainBundle.infoDictionary[@"CFBundleVersion"], THEFT4_DEFAULT_RUNTIME_WAIT_FIXES, THEFT4_DEFAULT_DIRECT_GUEST_CLOCK];
+    if(theft4_gpu_monitor_enabled())header=[header stringByAppendingString:@"# gpu rows: frame column=Metal plan sequence; time=host reap timestamp; GPU command-buffer intervals summed per present group; invalid>0 means partial/unavailable; CPU submit includes wait/drawable; no GPU utilization or per-pass timings\n"];
     header = [header stringByAppendingFormat:@"marker,,%llu,,%@\n",
         (unsigned long long)(CACurrentMediaTime() * 1e9), Theft4PerformanceProfileFields()];
     if (![header writeToURL:_publicationCaptureURL atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
@@ -2972,6 +2999,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     rex_frame_scheduling_capture(1);
     rex_runtime_callers_enable(1);
     dispatch_resume(_runtimeCallerTimer);
+    _gpuCaptureCursor=0;
     _publicationCaptureCursor = theft4_publication_capture_start();
     _publicationCaptureStartTime = CACurrentMediaTime();
     _publicationCaptureActive = YES;
@@ -3037,7 +3065,13 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     const CFTimeInterval elapsed = now - _fpsLastTime;
     if (elapsed >= 0.2) {
         const double fps = (double)(frames - _fpsLastFrames) / elapsed;
-        _fpsLabel.text = [NSString stringWithFormat:@"%4.1f FPS", fps];
+        NSString *fpsText=_showFPS.on?[NSString stringWithFormat:@"%4.1f FPS",fps]:@"";
+        if(_bringupOverlay.showGPU.on) {
+            theft4_gpu_sample gpu={0};
+            const BOOL valid=theft4_gpu_monitor_latest(&gpu)&&gpu.invalid==0&&gpu.batches!=0;
+            NSString *gpuText=valid?[NSString stringWithFormat:@"GPU %.1f ms",gpu.gpu_ms]:@"GPU --";
+            _fpsLabel.text=_showFPS.on?[NSString stringWithFormat:@"%@ | %@",fpsText,gpuText]:gpuText;
+        } else _fpsLabel.text=fpsText;
         _fpsLastFrames = frames;
         _fpsLastTime = now;
     }
@@ -3121,6 +3155,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         rex_frame_scheduling_set_mode(THEFT4_DEFAULT_FRAME_SCHEDULING);
         theft4_apply_performance_defaults();
         setenv("THEFT4_SKIP_INTRO", _bringupOverlay.skipIntro.on ? "1" : "0", 1);
+        theft4_gpu_monitor_start(_bringupOverlay.showGPU.on);
+        if (_bringupOverlay.showGPU.on) _performanceCapture.on=YES;
         if (_performanceCapture.on) [self beginPublicationCapture];
         // Apply the persisted launcher choice before the background runtime
         // reads and validates its native-renderer launch configuration.

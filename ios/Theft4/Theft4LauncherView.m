@@ -237,6 +237,9 @@ static UISegmentedControl *ChoiceControl(NSArray<NSString *> *items, NSString *i
     _play = Column(@[_playHeadline, _playIntro, _startButton, _playSaveNote], 22);
 
     _showCPUUsage = [UISwitch new];
+    _showGPU = [UISwitch new];
+    _showGPU.onTintColor = Ink(0xB6884D);
+    _showGPU.accessibilityIdentifier = @"settings.showGPU";
     _showFrameTime = [UISwitch new];
     _showFPS = [UISwitch new];
     _showControls = [UISwitch new];
@@ -378,6 +381,7 @@ static UISegmentedControl *ChoiceControl(NSArray<NSString *> *items, NSString *i
 
     _interfacePage = Column(@[
         [self setting:@"CPU / THREAD GRAPH" detail:@"Compact device-core and game-thread activity. Updates once per second; included in long captures while enabled." toggle:_showCPUUsage],
+        [self setting:@"GPU / METAL MONITOR" detail:@"Direct Metal GPU command-buffer timing. Shows GPU milliseconds and automatically arms the five-minute performance capture on Play. Off on each app launch. No detailed GPU counters." toggle:_showGPU],
         [self setting:@"FRAME COUNTER" detail:@"Unique game frames in the top-right corner." toggle:_showFPS],
         [self setting:@"FRAME-TIME GRAPH" detail:@"Frame delivery against the 33.3 ms target. Double-tap for a short detailed profile. Hold to mark a lag spike or stop and save a long capture." toggle:_showFrameTime],
         [self setting:@"TOUCH CONTROLS" detail:@"Physical controllers continue to work when the overlay is hidden." toggle:_showControls],

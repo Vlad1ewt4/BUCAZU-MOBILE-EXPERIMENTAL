@@ -13,6 +13,9 @@
 #include <cstdlib>
 #include <map>
 #include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include "theft4_metal_presenter.h"
+#endif
 namespace theft4::metal {
 namespace {
 class Backend final:public render::FrameBackend {
@@ -104,7 +107,12 @@ class Backend final:public render::FrameBackend {
     }
     using Clock=std::chrono::steady_clock;
     const bool diagnostics=!theft4_retail_mode();
-    const auto now=[&]{return diagnostics?Clock::now():Clock::time_point{};};
+    #if TARGET_OS_IOS
+    const bool monitor=theft4_gpu_monitor_enabled();
+#else
+    constexpr bool monitor=false;
+#endif
+    const auto now=[&]{return (diagnostics||monitor)?Clock::now():Clock::time_point{};};
     const auto began=now();
     // Sample one presentation group in 15, including non-present batches.
     const bool sample=diagnostics&&presentations_%15==0;
@@ -115,12 +123,12 @@ class Backend final:public render::FrameBackend {
     // is complete. The legacy path remains selectable without rebuilding.
     const auto admit=[&](std::string& gate_error) {
       while(!pending_.empty() && (pending_.front().receipt.Completed() || pending_.size()>=maximum_)) {
-        if(!FinishOldest(gate_error,sample?&receipt_wait_ms:nullptr))return false;
+        if(!FinishOldest(gate_error,(sample||monitor)?&receipt_wait_ms:nullptr))return false;
       }
       return true;
     };
     if(!p25_deferred_admission_&&!admit(error))return false;
-    double admission_ms=diagnostics?std::chrono::duration<double,std::milli>(now()-began).count():0;
+    double admission_ms=(diagnostics||monitor)?std::chrono::duration<double,std::milli>(now()-began).count():0;
     const auto p31_tier=theft4::P31EffectiveThermalTier();
     const bool p31_counters=theft4::P31DetailedCountersAllowed(p31_tier);
     if(diagnostics&&p31_tier!=p31_logged_tier_) {
@@ -138,14 +146,14 @@ class Backend final:public render::FrameBackend {
     const auto acquire_drawable=[&](id<CAMetalDrawable> __strong& drawable,std::string& gate_error) {
       const auto drawable_begin=now();
       drawable=[layer_ nextDrawable];
-      if(diagnostics)drawable_ms=std::chrono::duration<double,std::milli>(now()-drawable_begin).count();
+      if(diagnostics||monitor)drawable_ms=std::chrono::duration<double,std::milli>(now()-drawable_begin).count();
       if(!drawable){gate_error="Metal drawable temporarily unavailable";return false;}
       return true;
     };
     const FrameAdapter::AdmissionGate deferred_gate=[&](id<CAMetalDrawable> __strong& drawable,std::string& gate_error) {
       const auto late_begin=now();
       if(!admit(gate_error))return false;
-      if(diagnostics)admission_ms+=std::chrono::duration<double,std::milli>(now()-late_begin).count();
+      if(diagnostics||monitor)admission_ms+=std::chrono::duration<double,std::milli>(now()-late_begin).count();
       return !present||acquire_drawable(drawable,gate_error);
     };
     @autoreleasepool {
@@ -171,7 +179,7 @@ class Backend final:public render::FrameBackend {
     }
     if(!receipt)return false;
     const auto submitted_at=now();
-    const double submit_ms=diagnostics?std::chrono::duration<double,std::milli>(submitted_at-began).count():0;
+    const double submit_ms=(diagnostics||monitor)?std::chrono::duration<double,std::milli>(submitted_at-began).count():0;
     // The periodic summary can miss the exact spike. Keep a bounded slow-only
     // record of admission, driver preparation and encoding for attribution.
     if(diagnostics&&submit_ms>40&&slow_submissions_<256&&
@@ -256,9 +264,12 @@ class Backend final:public render::FrameBackend {
     // owners for the content journal, but release CPU captures after encoding
     // so their arena pages can be reused by the next frontend batch. Only an
     // explicitly profiled submission needs the full plan for pass attribution.
+    const auto monitored_commands=monitor?uint64_t(plan->commands.size()):0;
     auto surfaces=plan->surfaces;
     pending_.push_back({std::move(receipt),profile_gpu?std::move(plan):nullptr,std::move(surfaces),
-                       present,timing.render_passes,timing.image_copies,sequence,sample});
+                       present,timing.render_passes,timing.image_copies,sequence,sample,
+                       monitor,monitored_commands,
+                       submit_ms,receipt_wait_ms,drawable_ms});
     error.clear();return true;
   }
   bool Drain(std::string& error) override {
@@ -314,6 +325,8 @@ class Backend final:public render::FrameBackend {
     std::vector<std::shared_ptr<const render::Surface>> surfaces;
     bool present=false;uint64_t render_passes=0,image_copies=0;
     uint64_t sequence=0;bool sampled=false;
+    bool monitor=false;uint64_t commands=0;
+    double submit_ms=0,wait_ms=0,drawable_ms=0;
   };
   struct SubmitProbe {
     size_t batches=0,max_pending=0;
@@ -334,6 +347,21 @@ class Backend final:public render::FrameBackend {
     const auto wait_begin=wait_ms?Clock::now():Clock::time_point{};
     const bool okay=submitted.receipt.Wait(error);
     if(wait_ms)*wait_ms+=std::chrono::duration<double,std::milli>(Clock::now()-wait_begin).count();
+    #if TARGET_OS_IOS
+    if(submitted.monitor) {
+      const double gpu=okay?submitted.receipt.GpuMilliseconds():0;
+      ++monitor_frame_.batches;monitor_frame_.commands+=submitted.commands;
+      monitor_frame_.submit_ms+=submitted.submit_ms;
+      monitor_frame_.wait_ms+=submitted.wait_ms;
+      monitor_frame_.drawable_ms+=submitted.drawable_ms;
+      if(std::isfinite(gpu)&&gpu>0)monitor_frame_.gpu_ms+=gpu;
+      else ++monitor_frame_.invalid;
+      if(submitted.present) {
+        monitor_frame_.sequence=submitted.sequence;
+        theft4_gpu_monitor_record(monitor_frame_);monitor_frame_={};
+      }
+    }
+#endif
     if(okay&&!theft4_retail_mode()) {
       if(submitted.present&&gpu_sample_count_%60==0) {
         char context[256];std::snprintf(context,sizeof(context),"gta4-metal-device-context: thermal-state=%ld low-power=%d",
@@ -428,6 +456,9 @@ class Backend final:public render::FrameBackend {
   bool p25_deferred_admission_=true;
   unsigned p31_logged_tier_=~0u;
   void (*diagnostic_)(const char*)=nullptr;
+  #if TARGET_OS_IOS
+  theft4_gpu_sample monitor_frame_{};
+#endif
   uint64_t presentations_=0;double last_gpu_ms_=0;
   uint32_t slow_submissions_=0;
   std::chrono::steady_clock::time_point last_slow_submission_{};

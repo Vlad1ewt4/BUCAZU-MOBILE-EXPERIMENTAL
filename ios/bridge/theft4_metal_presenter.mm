@@ -5,6 +5,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <os/lock.h>
 #include <atomic>
+#include <array>
+#include <algorithm>
+#import <QuartzCore/QuartzCore.h>
 #include <chrono>
 #include <cmath>
 #include <string>
@@ -27,6 +30,14 @@ std::atomic<uint64_t> published_game_frames{0};
 theft4::FrameTimeHistory<> frame_time_history;
 theft4::PublicationTrace<> publication_trace;
 std::atomic<bool> fps_counter_enabled{false};
+// Single renderer writer; readers use a separate short lock. The writer
+// never blocks: a contended record is counted, not retried.
+constexpr size_t kGpuMonitorCapacity = 16384;
+std::array<theft4_gpu_sample,kGpuMonitorCapacity> gpu_monitor_ring{};
+os_unfair_lock gpu_monitor_lock = OS_UNFAIR_LOCK_INIT;
+std::atomic<bool> gpu_monitor_enabled{false};
+std::atomic<uint64_t> gpu_monitor_dropped{0};
+uint64_t gpu_monitor_written=0;
 
 // Protected by presenter_lock. Latched before the game renderer is created.
 theft4_output_policy launch_output = theft4_output_policy_for_enhanced(true);
@@ -71,6 +82,60 @@ id<MTLCommandBuffer> EnsureFrameCommandBufferLocked() {
 }
 
 }  // namespace
+
+void theft4_gpu_monitor_start(bool enabled) {
+  gpu_monitor_enabled.store(false,std::memory_order_release);
+  os_unfair_lock_lock(&gpu_monitor_lock);
+  gpu_monitor_written=0;
+  gpu_monitor_dropped.store(0,std::memory_order_relaxed);
+  os_unfair_lock_unlock(&gpu_monitor_lock);
+  gpu_monitor_enabled.store(enabled,std::memory_order_release);
+}
+bool theft4_gpu_monitor_enabled(void) {
+  return gpu_monitor_enabled.load(std::memory_order_acquire);
+}
+void theft4_gpu_monitor_record(theft4_gpu_sample sample) {
+  if(!theft4_gpu_monitor_enabled())return;
+  if(!os_unfair_lock_trylock(&gpu_monitor_lock)) {
+    gpu_monitor_dropped.fetch_add(1,std::memory_order_relaxed);return;
+  }
+  if(theft4_gpu_monitor_enabled()) {
+    sample.monotonic_ns=uint64_t(CACurrentMediaTime()*1e9);
+    gpu_monitor_ring[gpu_monitor_written++%kGpuMonitorCapacity]=sample;
+  }
+  os_unfair_lock_unlock(&gpu_monitor_lock);
+}
+bool theft4_gpu_monitor_latest(theft4_gpu_sample* out) {
+  if(!out)return false;
+  os_unfair_lock_lock(&gpu_monitor_lock);
+  const bool valid=gpu_monitor_written!=0;
+  if(valid)*out=gpu_monitor_ring[(gpu_monitor_written-1)%kGpuMonitorCapacity];
+  os_unfair_lock_unlock(&gpu_monitor_lock);
+  return valid;
+}
+uint32_t theft4_gpu_monitor_read(uint64_t* cursor,theft4_gpu_sample* out,
+    uint32_t capacity,uint64_t cutoff_ns,uint64_t* lost) {
+  if(!cursor||!out||!lost)return 0;
+  os_unfair_lock_lock(&gpu_monitor_lock);
+  const uint64_t first=gpu_monitor_written>kGpuMonitorCapacity?
+      gpu_monitor_written-kGpuMonitorCapacity:0;
+  *lost=*cursor<first?first-*cursor:0;
+  if(*cursor<first)*cursor=first;
+  if(*cursor>gpu_monitor_written)*cursor=gpu_monitor_written;
+  const auto limit=uint32_t(std::min<uint64_t>(capacity,gpu_monitor_written-*cursor));
+  uint32_t n=0;
+  while(n<limit) {
+    const auto& sample=gpu_monitor_ring[(*cursor+n)%kGpuMonitorCapacity];
+    if(sample.monotonic_ns>cutoff_ns)break;
+    out[n++]=sample;
+  }
+  *cursor+=n;
+  os_unfair_lock_unlock(&gpu_monitor_lock);
+  return n;
+}
+uint64_t theft4_gpu_monitor_dropped(void) {
+  return gpu_monitor_dropped.load(std::memory_order_relaxed);
+}
 
 const char* theft4_metal_shader_library_directory(void) {
   static const std::string directory=[] {

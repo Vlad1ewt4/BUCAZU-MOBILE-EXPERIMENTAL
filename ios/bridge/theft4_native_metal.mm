@@ -844,7 +844,11 @@ bool Receipt::Wait(std::string& error) const {
   return true;
 }
 bool Receipt::Completed() const { return buffer_ && buffer_.status == MTLCommandBufferStatusCompleted; }
-double Receipt::GpuMilliseconds() const { return Completed() ? (buffer_.GPUEndTime - buffer_.GPUStartTime) * 1000 : 0; }
+double Receipt::GpuMilliseconds() const {
+  if(!Completed())return 0;
+  const double start=buffer_.GPUStartTime,end=buffer_.GPUEndTime;
+  return start>0&&end>start?(end-start)*1000:0;
+}
 std::vector<GpuPassTiming> Receipt::GpuPassTimings() const {
   std::vector<GpuPassTiming> result;
   if(!Completed()||!counters_||!profiled_passes_)return result;

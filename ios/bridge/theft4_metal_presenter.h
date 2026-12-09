@@ -81,6 +81,21 @@ void theft4_publication_capture_stop(void);
 uint32_t theft4_publication_capture_read(uint64_t* cursor,
     theft4_publication_sample* samples, uint32_t capacity, uint64_t* lost);
 
+// P55D: opt-in direct Metal completion timing, not hardware utilization.
+// CPU submit includes admission and existing receipt waits. GPU work sums
+// command-buffer execution intervals; it is not a frame latency or busy %.
+typedef struct theft4_gpu_sample {
+  uint64_t sequence, monotonic_ns, commands, batches, invalid;
+  double gpu_ms, submit_ms, wait_ms, drawable_ms;
+} theft4_gpu_sample;
+void theft4_gpu_monitor_start(bool enabled);
+bool theft4_gpu_monitor_enabled(void);
+void theft4_gpu_monitor_record(theft4_gpu_sample sample);
+bool theft4_gpu_monitor_latest(theft4_gpu_sample* out);
+uint32_t theft4_gpu_monitor_read(uint64_t* cursor, theft4_gpu_sample* out,
+    uint32_t capacity, uint64_t cutoff_ns, uint64_t* lost);
+uint64_t theft4_gpu_monitor_dropped(void);
+
 // Rolling publication intervals, not physical display scanout times. UI control
 // and snapshots are main-thread only; the presenter is the sole sample writer.
 #define THEFT4_FRAME_TIME_SAMPLES 180
