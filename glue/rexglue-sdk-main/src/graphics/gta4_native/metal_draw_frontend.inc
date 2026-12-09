@@ -486,18 +486,18 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     NativeSharedConstants shared;
     // Descriptor arrays remain zero: offline Metal lowering binds each reflected
     // fetch directly, without guest descriptor indices or GPU addresses.
-    shared.booleans=PackNativeShaderBooleans(command.shader_state->vertex_booleans,command.shader_state->pixel_booleans);
+    shared.booleans=shared_semantics.booleans;
     shared.alpha_threshold=fixed.alpha_reference;shared.alpha_to_mask=fixed.alpha_to_mask;
     shared.alpha_to_mask_sample_count=uint32_t(target.samples);
     shared.half_pixel_offset_x=1.0f/target.logical_width;shared.half_pixel_offset_y=-1.0f/target.logical_height;
     const auto scale=CalculateFragmentCoordinateScale(target.logical_width,target.logical_height,target.width,target.height);
     shared.fragment_coordinate_scale_x=scale.x;shared.fragment_coordinate_scale_y=scale.y;
-    for(size_t i=0;i<4;++i)shared.clip_plane[i]=std::bit_cast<float>(fixed.clip_plane_bits[i]);
+    for(size_t i=0;i<4;++i)shared.clip_plane[i]=std::bit_cast<float>(shared_semantics.clip_plane_bits[i]);
     shared.clip_plane_enabled=(fixed.user_clip_plane_enable_mask&1u)!=0;
     for(size_t i=0;i<kNativeColorOutputTargetCount;++i)
-      shared.color_output[i]=NativeColorOutput(state.render_targets[i].address,(target.color_attachment_mask&(1u<<i))!=0);
+      shared.color_output[i]=NativeColorOutput(shared_semantics.color_info[i],(shared_semantics.color_mask&(1u<<i))!=0);
     for(size_t i=0;i<kShaderTextureCount;++i)
-      shared.sampler_lod_bias[i]=NativeSamplerLodBias(command.texture_fetches[i].lod_bias,caps.maximum_sampler_lod_bias);
+      shared.sampler_lod_bias[i]=NativeSamplerLodBias(shared_semantics.lod_bias[i],caps.maximum_sampler_lod_bias);
     shared.motion_blur_time_scale=MotionBlurTimeScale(command.environmental_data.get());
     if(command.environmental_data) {
       const auto& e=*command.environmental_data;shared.environmental_valid_fields=e.valid_fields;
