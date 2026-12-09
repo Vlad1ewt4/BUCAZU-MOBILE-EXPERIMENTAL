@@ -293,23 +293,33 @@ class AuthoritativeConstantState {
       return version->materialized;
     }
 
-    std::vector<std::shared_ptr<const ConstantStateVersion>> chain;
-    std::shared_ptr<const ConstantStateVersion> cursor = version;
-    while (cursor && !cursor->materialized) {
-      chain.push_back(cursor);
-      cursor = cursor->parent;
+    // P59: version owns its immutable ancestor chain until the final reset.
+    // No per-ancestor shared_ptr increments or temporary heap allocation on
+    // the ordinary <=65-node render-worker path. External longer chains fall
+    // back to a vector of borrowed pointers without changing replay order.
+    std::array<const ConstantStateVersion*,kMaximumDeferredAncestors+1> chain;
+    std::vector<const ConstantStateVersion*> overflow;
+    size_t count=0;
+    const ConstantStateVersion* cursor=version.get();
+    while(cursor&&!cursor->materialized) {
+      if(count<chain.size())chain[count]=cursor;
+      else overflow.push_back(cursor);
+      ++count;
+      cursor=cursor->parent.get();
     }
     auto bytes = std::make_shared<std::vector<uint8_t>>(
         cursor && cursor->materialized ? *cursor->materialized
                                        : std::vector<uint8_t>(version->byte_size));
-    for (auto node = chain.rbegin(); node != chain.rend(); ++node) {
-      if ((*node)->byte_size != bytes->size() ||
-          !ValidateConstantPayloadDelta((*node)->delta, bytes->size())) {
+    while(count) {
+      --count;
+      const auto* node=count<chain.size()?chain[count]:overflow[count-chain.size()];
+      if (node->byte_size != bytes->size() ||
+          !ValidateConstantPayloadDelta(node->delta, bytes->size())) {
         return {};
       }
-      for (const ConstantDeltaRange& range : (*node)->delta.ranges) {
+      for (const auto& range : node->delta.ranges) {
         std::memcpy(bytes->data() + range.destination_offset,
-                    (*node)->delta.payload.data() + range.payload_offset, range.byte_count);
+                    node->delta.payload.data() + range.payload_offset, range.byte_count);
       }
     }
     version->materialized = bytes;
