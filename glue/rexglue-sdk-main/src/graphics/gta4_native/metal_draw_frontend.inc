@@ -89,8 +89,10 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         if(format==VK_FORMAT_UNDEFINED||format==VK_FORMAT_D24_UNORM_S8_UINT||format==VK_FORMAT_D32_SFLOAT_S8_UINT)
           return reject("Metal static texture format unavailable");
         std::span<const uint8_t> payload=resource->payload;
-        std::vector<r::source::TextureUploadMip> mips;
-        mips.reserve(resource->mip_levels.size());
+        // P60: synchronous worker-local descriptor scratch; neither ASTC
+        // preparation nor DecodeImageUpload retains these temporary vectors.
+        static thread_local std::vector<r::source::TextureUploadMip> mips;
+        mips.clear();mips.reserve(resource->mip_levels.size());
         for(const auto& m:resource->mip_levels)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
             m.layer_count,m.buffer_row_length,m.buffer_image_height,m.payload_offset,m.payload_size});
 #ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
@@ -98,8 +100,8 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         const bool bc=format==VK_FORMAT_BC1_RGBA_UNORM_BLOCK||format==VK_FORMAT_BC2_UNORM_BLOCK||format==VK_FORMAT_BC3_UNORM_BLOCK;
         const char* setting=std::getenv("THEFT4_ASTC_ENABLED");const bool astc=setting&&std::strcmp(setting,"1")==0;
         if(bc&&(!caps.bc_textures||astc)) {
-          std::vector<theft4::astc::Mip> input_mips;
-          input_mips.reserve(mips.size());
+          static thread_local std::vector<theft4::astc::Mip> input_mips;
+          input_mips.clear();input_mips.reserve(mips.size());
           for(const auto& m:mips)input_mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,m.layer_count,
               m.buffer_row_length,m.buffer_image_height,size_t(m.payload_offset),size_t(m.payload_size)});
           const auto bc_format=format==VK_FORMAT_BC1_RGBA_UNORM_BLOCK?theft4::astc::BcFormat::kBc1:

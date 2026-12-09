@@ -107,6 +107,41 @@ std::string CacheKey(const Input& input) {
   return key;
 }
 
+// P60: memoize only the deterministic file path, not decoded data or
+// validation. Exact root and numeric filename components are checked on
+// every hit; collisions replace a slot. The disk schema is unchanged.
+const std::filesystem::path& RuntimeAstcPath(const Input& input,
+                                            const std::filesystem::path& root) {
+  struct Entry {
+    uint64_t hash=0;
+    uint32_t format=0,width=0,height=0;
+    size_t mip_count=0;
+    bool valid=false;
+    std::filesystem::path path;
+  };
+  struct Memo {
+    std::filesystem::path root;
+    std::array<Entry,512> entries;
+  };
+  static thread_local Memo memo;
+  if(memo.root!=root) {
+    for(auto& entry:memo.entries)entry=Entry{};
+    memo.root=root;
+  }
+  const auto format=uint32_t(input.format);
+  uint64_t key=input.content_hash^(uint64_t(input.width)<<32)^input.height;
+  key^=uint64_t(input.mips.size())*0x9e3779b97f4a7c15ull;
+  key^=uint64_t(format)*0xbf58476d1ce4e5b9ull;
+  key^=key>>33;key*=0xff51afd7ed558ccdull;key^=key>>33;
+  auto& slot=memo.entries[size_t(key)&(memo.entries.size()-1)];
+  if(!slot.valid||slot.hash!=input.content_hash||slot.format!=format||
+      slot.width!=input.width||slot.height!=input.height||slot.mip_count!=input.mips.size()) {
+    auto path=root/"astc-v1"/(CacheKey(input)+".bin");
+    slot={input.content_hash,format,input.width,input.height,input.mips.size(),true,std::move(path)};
+  }
+  return slot.path;
+}
+
 bool ValidInput(const Input& input, std::string* error) {
   if (input.format != BcFormat::kBc1 && input.format != BcFormat::kBc2 &&
       input.format != BcFormat::kBc3) {
@@ -578,7 +613,9 @@ static bool PrepareAstc4x4Impl(const Input& input, const std::filesystem::path& 
       return false;
     }
   }
-  const auto path = preparation_root / "astc-v1" / (CacheKey(input) + ".bin");
+  std::filesystem::path uncached_path;
+  const auto& path=runtime?RuntimeAstcPath(input,preparation_root):
+      (uncached_path=preparation_root/"astc-v1"/(CacheKey(input)+".bin"));
   size_t runtime_payload_size = 0;
   if (runtime) {
     for (const Mip& mip : input.mips) {
