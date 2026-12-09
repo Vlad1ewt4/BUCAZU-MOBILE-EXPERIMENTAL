@@ -609,8 +609,12 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     std::vector<std::vector<uint8_t>> expanded;
     if(!r::ExpandGuestRectangleStreams(inputs,selected,indexed?base_vertex:0,expanded,error))return false;
     for(size_t i=0;i<slots.size();++i) {
-      auto bytes=make_bytes(expanded[i],{primitive,slots[i],count,uint32_t(base_vertex)});
-      if(!bytes)return reject("Metal rectangle vertex packet allocation failed");
+      if(expanded[i].empty()||expanded[i].size()>64*1024*1024)
+        return reject("Metal rectangle vertex packet allocation failed");
+      auto bytes=std::make_shared<r::Bytes>();
+      bytes->generation=++next_native_metal_allocation_;
+      bytes->conversion={primitive,slots[i],count,uint32_t(base_vertex)};
+      bytes->value=std::move(expanded[i]);
       draw.vertices[slots[i]]={bytes,0,bytes->value.size()};
     }
     count=count/3*4;first=0;indexed=false;base_vertex=0;draw.base_vertex=0;
