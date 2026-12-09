@@ -665,9 +665,11 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
     const auto runs=[](uint32_t dirty,uint32_t active,auto&& apply) {
       while(dirty) {
         const unsigned first=std::countr_zero(dirty);
-        unsigned end=first;
-        while(end<30&&(active&(1u<<(end+1))))++end;
-        const uint32_t run=dirty&((1u<<(end+1))-1u);
+        // P64: active contiguous run via a single bit scan. The binding
+        // ABI has slots 0..30 (or 0..15 for samplers). Never shift by 32.
+        const unsigned length=std::min<unsigned>(31u-first,std::countr_one(active>>first));
+        const unsigned end=first+length-1;
+        const uint32_t run=dirty&((uint32_t(1)<<(end+1))-1u);
         const unsigned last=31u-std::countl_zero(run);
         apply(first,last);
         dirty&=~run;

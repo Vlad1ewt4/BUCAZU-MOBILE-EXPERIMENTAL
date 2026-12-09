@@ -103,11 +103,12 @@ struct FrameAdapter::Impl {
       error="Drawable allocation differs from the declared Metal frame output";return false;
     }
     if(auto it=surfaces.find(s->key);it!=surfaces.end()) {
-      const auto owner=it->second.owner.lock();
-      if(owner) {
-        if(owner.owner_before(s)||s.owner_before(owner)||it->second.descriptor!=*s||
+      // P64: s is already a strong owner. Exact control-block equality
+      // proves liveness for a hit without a weak_ptr.lock()/release pair.
+      if(!it->second.owner.expired()) {
+        if(it->second.owner.owner_before(s)||s.owner_before(it->second.owner)||it->second.descriptor!=*s||
            it->second.external!=bool(external)) {
-          error="Mutable Metal surface generation changed identity for allocation "+std::to_string(s->key.id)+" generation "+std::to_string(s->key.generation)+" (owner="+std::to_string(owner.owner_before(s)||s.owner_before(owner))+", descriptor="+std::to_string(it->second.descriptor!=*s)+", external="+std::to_string(it->second.external!=bool(external))+")";return false;
+          error="Mutable Metal surface generation changed identity for allocation "+std::to_string(s->key.id)+" generation "+std::to_string(s->key.generation)+" (owner="+std::to_string(it->second.owner.owner_before(s)||s.owner_before(it->second.owner))+", descriptor="+std::to_string(it->second.descriptor!=*s)+", external="+std::to_string(it->second.external!=bool(external))+")";return false;
         }
         // CAMetalLayer rotates physical drawables for the same logical output.
         // Each encoded command buffer retains its own texture, so rebinding the
