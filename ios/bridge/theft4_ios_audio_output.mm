@@ -12,6 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <rex/audio/conversion.h>
 #include <rex/audio/handoff_trace.h>
@@ -55,6 +58,10 @@ struct theft4_ios_audio_output {
   uint64_t logged_rebuffer_events = 0;
   uint64_t logged_dropped_blocks = 0;
   std::mutex producer_mutex;
+  const bool p46_vector_output = [] {
+    const char* v = std::getenv("THEFT4_P46_VECTOR_OUTPUT");
+    return !v || std::strcmp(v, "0") != 0;
+  }();
   const bool p33_direct_ring = [] {
     const char* setting = std::getenv("THEFT4_P33_DIRECT_RING");
     return !setting || std::strcmp(setting, "0") != 0;
@@ -87,6 +94,43 @@ float SanitizeSample(float sample, uint64_t* clipped, uint64_t* nonfinite) {
   }
   return sample;
 }
+
+#if defined(__aarch64__)
+// All finite values in [-1,1], including signed zero and subnormals, are
+// copied bit-for-bit. Any exceptional vector retains the scalar policy.
+inline bool P46Clean4(float32x4_t x) {
+  const auto bits = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x7fffffffu));
+  return vmaxvq_u32(bits) <= 0x3f800000u;
+}
+void P46CopyInterleaved(float* dst, const float* src, size_t samples,
+                        uint64_t* clipped, uint64_t* nonfinite) {
+  size_t i = 0;
+  for (; i + 4 <= samples; i += 4) {
+    const auto v = vld1q_f32(src + i);
+    if (P46Clean4(v)) vst1q_f32(dst + i, v);
+    else for (size_t j = 0; j < 4; ++j)
+      dst[i+j] = SanitizeSample(src[i+j], clipped, nonfinite);
+  }
+  for (; i < samples; ++i) dst[i] = SanitizeSample(src[i], clipped, nonfinite);
+}
+void P46CopyPlanar(float* left, float* right, const float* src, size_t frames,
+                   uint64_t* clipped, uint64_t* nonfinite) {
+  size_t i = 0;
+  for (; i + 4 <= frames; i += 4) {
+    const auto v = vld2q_f32(src + 2*i);
+    if (P46Clean4(v.val[0]) && P46Clean4(v.val[1])) {
+      vst1q_f32(left+i, v.val[0]); vst1q_f32(right+i, v.val[1]);
+    } else for (size_t j = 0; j < 4; ++j) {
+      left[i+j] = SanitizeSample(src[2*(i+j)], clipped, nonfinite);
+      right[i+j] = SanitizeSample(src[2*(i+j)+1], clipped, nonfinite);
+    }
+  }
+  for (; i < frames; ++i) {
+    left[i] = SanitizeSample(src[2*i], clipped, nonfinite);
+    right[i] = SanitizeSample(src[2*i+1], clipped, nonfinite);
+  }
+}
+#endif
 
 OSStatus RenderAudio(void* context, AudioUnitRenderActionFlags*,
                      const AudioTimeStamp*, UInt32, UInt32 frame_count,
@@ -141,6 +185,14 @@ OSStatus RenderAudio(void* context, AudioUnitRenderActionFlags*,
 
   if (buffers->mNumberBuffers == 1 && buffers->mBuffers[0].mData) {
     auto* destination = static_cast<float*>(buffers->mBuffers[0].mData);
+#if defined(__aarch64__)
+    if (output->p46_vector_output && !output->fade_in_frames) {
+      const size_t offset = read % kRingFrames;
+      const size_t first = std::min<size_t>(available, kRingFrames - offset);
+      P46CopyInterleaved(destination, output->ring.data()+2*offset, 2*first, &clipped, &nonfinite);
+      P46CopyInterleaved(destination+2*first, output->ring.data(), 2*(available-first), &clipped, &nonfinite);
+    } else
+#endif
     for (uint32_t frame = 0; frame < available; ++frame) {
       const size_t source = ((read + frame) % kRingFrames) * kChannels;
       destination[frame * 2] =
@@ -160,6 +212,14 @@ OSStatus RenderAudio(void* context, AudioUnitRenderActionFlags*,
              buffers->mBuffers[0].mData && buffers->mBuffers[1].mData) {
     auto* left = static_cast<float*>(buffers->mBuffers[0].mData);
     auto* right = static_cast<float*>(buffers->mBuffers[1].mData);
+#if defined(__aarch64__)
+    if (output->p46_vector_output && !output->fade_in_frames) {
+      const size_t offset = read % kRingFrames;
+      const size_t first = std::min<size_t>(available, kRingFrames - offset);
+      P46CopyPlanar(left, right, output->ring.data()+2*offset, first, &clipped, &nonfinite);
+      P46CopyPlanar(left+first, right+first, output->ring.data(), available-first, &clipped, &nonfinite);
+    } else
+#endif
     for (uint32_t frame = 0; frame < available; ++frame) {
       const size_t source = ((read + frame) % kRingFrames) * kChannels;
       left[frame] = SanitizeSample(output->ring[source], &clipped, &nonfinite);
