@@ -13,6 +13,10 @@
 #include <rex/thread/atomic.h>
 #include <rex/thread.h>
 #include <rex/assert.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <cstdlib>
+#endif
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -36,6 +40,24 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, bool change_i
   uint32_t pcr_addr = static_cast<uint32_t>(ctx->r13.u64);
   const uint32_t self = rex::byte_swap(pcr_addr);
   assert_true(lock->prcb_of_owner.value != self);
+#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__)
+  // Restrict test-and-test-and-set to observed audio guest call sites.
+  const auto lr = uint32_t(ctx->lr);
+  static const bool p45_enabled = [] {
+    const char* v = std::getenv("THEFT4_P45_AUDIO_TTAS");
+    return !v || v[0] != '0' || v[1] != '\0';
+  }();
+  if (p45_enabled && (lr == 0x8218FFF4 || lr == 0x82190164 ||
+                      lr == 0x82191720 || lr == 0x821917D8 || lr == 0x821918B0)) {
+    for (;;) {
+      // Relaxed observation does not acquire ownership; the original CAS does.
+      if (__atomic_load_n(&lock->prcb_of_owner.value, __ATOMIC_RELAXED) == 0u &&
+          rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) break;
+      rex::thread::MaybeYield();
+    }
+    return old_irql;
+  }
+#endif
   while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
     rex::thread::MaybeYield();
   }
