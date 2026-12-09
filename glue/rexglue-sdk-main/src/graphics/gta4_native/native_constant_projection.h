@@ -164,9 +164,21 @@ inline bool CanReuseConstantProjection(const ConstantStateVersion* previous,
     if (!current || current->delta.complete_snapshot || !current->parent ||
         !ValidateConstantPayloadDelta(current->delta, current->byte_size)) return false;
     for (const auto& r : current->delta.ranges) {
-      for (uint32_t reg = r.destination_offset / 16;
-           reg <= (r.destination_offset + r.byte_count - 1) / 16; ++reg)
-        if (reg >= 256 || (mask[reg / 64] & (uint64_t(1) << (reg % 64)))) return false;
+      // P56: test the affected register interval in at most four word
+      // intersections instead of checking up to 256 individual registers.
+      const uint32_t first=r.destination_offset/16;
+      const uint32_t last=(r.destination_offset+r.byte_count-1)/16;
+      if(last>=256)return false;
+      const uint32_t first_word=first/64,last_word=last/64;
+      const uint64_t lo=~uint64_t(0)<<(first%64);
+      const uint64_t hi=~uint64_t(0)>>(63-last%64);
+      if(first_word==last_word) {
+        if(mask[first_word]&lo&hi)return false;
+      } else {
+        if((mask[first_word]&lo)||(mask[last_word]&hi))return false;
+        for(uint32_t word=first_word+1;word<last_word;++word)
+          if(mask[word])return false;
+      }
     }
     current = current->parent.get();
   }
