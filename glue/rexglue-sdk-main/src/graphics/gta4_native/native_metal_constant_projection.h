@@ -14,8 +14,9 @@ template<class Payload> class NativeMetalConstantProjection {
   std::shared_ptr<const Payload> Find(uint64_t vertex,uint64_t pixel,size_t bank,
       const std::shared_ptr<const ConstantStateVersion>& version,const NativeConstantUsage& usage) {
     if(!usage.known||bank>=2||!version)return {};
-    auto& e=entries_[bank][Slot(vertex,pixel)];
-    if(e.vertex!=vertex||e.pixel!=pixel||e.mask!=usage.banks[bank]||!e.payload)return {};
+    auto* entry=FindEntry(bank,vertex,pixel,usage.banks[bank]);
+    if(!entry)return {};
+    auto& e=*entry;
     // Most projection hits reference the identical immutable version. Prove
     // both pointer and control-block identity without a weak-to-strong atomic
     // acquisition or replacing an unchanged weak owner on every draw.
@@ -32,8 +33,14 @@ template<class Payload> class NativeMetalConstantProjection {
   void Remember(uint64_t vertex,uint64_t pixel,size_t bank,
       const std::shared_ptr<const ConstantStateVersion>& version,const NativeConstantUsage& usage,
       std::shared_ptr<const Payload> payload) {
-    if(usage.known&&bank<2&&version&&payload)
-      entries_[bank][Slot(vertex,pixel)]={vertex,pixel,usage.banks[bank],version,std::move(payload),version.get()};
+    if(!usage.known||bank>=2||!version||!payload)return;
+    auto& set=entries_[bank][Slot(vertex,pixel)];
+    auto* entry=FindEntry(bank,vertex,pixel,usage.banks[bank]);
+    if(!entry) {
+      for(auto& candidate:set.ways)if(!candidate.payload){entry=&candidate;break;}
+    }
+    if(!entry){entry=&set.ways[set.next];set.next=(set.next+1)%kWays;}
+    *entry={vertex,pixel,usage.banks[bank],version,std::move(payload),version.get()};
   }
   // Replay into a new, zero-initialized ABI prefix covering every known read.
   // Unknown reflection retains the full-bank fallback. The previous host
@@ -46,13 +53,13 @@ template<class Payload> class NativeMetalConstantProjection {
       std::span<uint8_t> output,ViewPayload&& view_payload,CopyGuest&& copy_guest) const {
     if(!usage.known||bank>=2||!version||output.size()>version->byte_size||
         output.size()<NativeMaskedConstantExtent(usage.banks[bank]))return 0;
-    const auto& e=entries_[bank][Slot(vertex,pixel)];
+    const auto* entry=FindEntry(bank,vertex,pixel,usage.banks[bank]);
     std::shared_ptr<const ConstantStateVersion> previous;
     std::shared_ptr<const Payload> payload;
     std::span<const uint8_t> host;
-    if(e.vertex==vertex&&e.pixel==pixel&&e.mask==usage.banks[bank]&&e.payload) {
-      previous=e.version.lock();
-      if(previous){payload=e.payload;host=view_payload(*payload);}
+    if(entry) {
+      previous=entry->version.lock();
+      if(previous){payload=entry->payload;host=view_payload(*payload);}
     }
     NativeMaskedConstantPlan plan;
     if(!plan.Build(version.get(),usage.banks[bank],previous.get(),host))return 0;
@@ -62,13 +69,30 @@ template<class Payload> class NativeMetalConstantProjection {
   uint64_t hits=0,changed_version_hits=0;
  private:
   bool diagnostics_;
-  static size_t Slot(uint64_t vertex,uint64_t pixel){return (vertex^(pixel>>7))%256;}
+  // P57: four ways, 128 sets: alternating shader pairs no longer
+  // evict each other after every draw. Retained payload cap doubles.
+  static constexpr size_t kWays=4,kSets=128;
+  static size_t Slot(uint64_t vertex,uint64_t pixel){
+    uint64_t h=vertex^(pixel>>7)^(pixel<<57);
+    h^=h>>33;h*=0xff51afd7ed558ccdull;h^=h>>33;
+    return size_t(h)&(kSets-1);
+  }
   struct Entry {
     uint64_t vertex=0,pixel=0;NativeConstantMask mask{};
     std::weak_ptr<const ConstantStateVersion> version;
     std::shared_ptr<const Payload> payload;
     const ConstantStateVersion* version_pointer=nullptr;
   };
-  std::array<std::array<Entry,256>,2> entries_{};
+  struct Set {std::array<Entry,kWays> ways{};size_t next=0;};
+  const Entry* FindEntry(size_t bank,uint64_t vertex,uint64_t pixel,const NativeConstantMask& mask) const {
+    const auto& set=entries_[bank][Slot(vertex,pixel)];
+    for(const auto& entry:set.ways)
+      if(entry.payload&&entry.vertex==vertex&&entry.pixel==pixel&&entry.mask==mask)return &entry;
+    return nullptr;
+  }
+  Entry* FindEntry(size_t bank,uint64_t vertex,uint64_t pixel,const NativeConstantMask& mask) {
+    return const_cast<Entry*>(std::as_const(*this).FindEntry(bank,vertex,pixel,mask));
+  }
+  std::array<std::array<Set,kSets>,2> entries_{};
 };
 }
