@@ -138,11 +138,11 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         NativeTextureCapabilities tcaps{caps.max_image_dimension_2d,true,true,
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT};
         if(!PrepareNativeTextureDescription(NativeResourceView<NativeTextureResource>(resource),format,nullptr,tcaps,description,error,&frame_state.reflections,&frame_state.virtuals))return false;
-        auto image=std::make_shared<r::Image>();const auto& m=*description.image;
+        r::Image image;const auto& m=*description.image;
         r::source::SampledImageDescription sampled{m.format,m.view_type,m.view_components,m.width,m.height,
             m.view_type==VK_IMAGE_VIEW_TYPE_3D?resource->info.depth+1:1,
             m.view_type==VK_IMAGE_VIEW_TYPE_2D_ARRAY?resource->info.depth+1:1,m.mip_levels};
-        if(!r::source::DecodeImageUpload(sampled,mips,payload.size(),*image,error))return false;
+        if(!r::source::DecodeImageUpload(sampled,mips,payload.size(),image,error))return false;
         // DecodeImageUpload has validated the mip ranges. Converted payloads
         // already own their storage: transfer it instead of copying the whole
         // ASTC/RGBA image on the render worker. Original BC remains a copy of
@@ -154,7 +154,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         // Keep the per-generation metadata separate for sampler policy.
         auto& memo=native_metal_frame_->image_memo;
         if(!memo)memo=std::make_unique<NativeMetalImageMemo<r::Image>>();
-        auto shared_image=memo->Find(resource->content_hash,*image,payload,conversion);
+        auto shared_image=memo->Find(resource->content_hash,image,payload,conversion);
         if(shared_image)count(light::MetalImageMemoHits);
         if(!shared_image) {
           auto bytes=std::make_shared<r::Bytes>();
@@ -167,8 +167,8 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
 #endif
             bytes->value.assign(payload.begin(),payload.end());
           // The span is no longer used after ownership transfer.
-          image->source=std::move(bytes);
-          shared_image=std::move(image);
+          image.source=std::move(bytes);
+          shared_image=std::make_shared<r::Image>(std::move(image));
           memo->Remember(resource->content_hash,shared_image);
         }
         metadata=std::shared_ptr<NativeTextureImage>(std::move(description.image));metadata->source.reset();
