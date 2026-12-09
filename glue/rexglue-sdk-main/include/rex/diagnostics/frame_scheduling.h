@@ -36,7 +36,9 @@ enum Work : uint32_t {
   AudioPrepare = 3,
   AudioMix = 4,
   XmaWork = 5,
-  XmaDecode = 6
+  XmaDecode = 6,
+  AudioBarrier = 7,
+  AudioDispatch = 8
 };
 void RegisterGuest(uint32_t guest_id, uint32_t entry_pc, uint32_t guest_cpu, int32_t guest_priority,
                    bool main);

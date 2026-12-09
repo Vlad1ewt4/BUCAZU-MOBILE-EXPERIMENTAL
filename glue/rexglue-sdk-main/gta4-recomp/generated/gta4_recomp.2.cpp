@@ -1,4 +1,5 @@
 #include "gta4_init.h"
+#include <rex/diagnostics/frame_scheduling.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <time.h>
@@ -43462,6 +43463,8 @@ loc_82191358:
 
 DEFINE_REX_FUNC(sub_82191360) {
 	REX_FUNC_PROLOGUE();
+	rex::diagnostics::frame_schedule::CpuScope p44_barrier(
+		rex::diagnostics::frame_schedule::AudioBarrier, uint32_t(ctx.lr));
 #if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__)
 	// No guest state or completion is fabricated. Only the retry delay changes.
 	static const bool p43_backoff = [] {
@@ -44096,7 +44099,11 @@ loc_8219179C:
 	ctx.ctr.u64 = ctx.r11.u64;
 	// bctrl 
 	ctx.lr = 0x821917AC;
-	REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+	{
+		rex::diagnostics::frame_schedule::CpuScope p44_callback(
+			rex::diagnostics::frame_schedule::AudioDispatch, uint32_t(ctx.ctr.u32));
+		REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+	}
 	// bl 0x82a75724
 	ctx.lr = 0x821917B0;
 	__imp__KeRaiseIrqlToDpcLevel(ctx, base);
@@ -44376,7 +44383,11 @@ loc_82191994:
 	ctx.ctr.u64 = ctx.r11.u64;
 	// bctrl 
 	ctx.lr = 0x821919A8;
-	REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+	{
+		rex::diagnostics::frame_schedule::CpuScope p44_callback(
+			rex::diagnostics::frame_schedule::AudioDispatch, uint32_t(ctx.ctr.u32));
+		REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+	}
 	// cmpwi cr6,r3,0
 	ctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);
 	// blt cr6,0x82191884

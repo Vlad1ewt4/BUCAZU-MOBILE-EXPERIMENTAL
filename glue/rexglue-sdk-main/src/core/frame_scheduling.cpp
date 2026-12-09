@@ -82,7 +82,7 @@ struct Local {
   int32_t guest_priority = 0;
   bool registered = false, disabled = false, applied_foreground = false, witness_reserved = false;
   uint64_t retry_after = 0;
-  uint64_t calls[7]{};
+  uint64_t calls[9]{};
   uint64_t witness_start = 0, witness_cpu = 0;
   std::unique_ptr<std::array<uint64_t, kBufferWords>> buffer;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
@@ -323,7 +323,7 @@ CpuToken BeginWork(Work work, uint32_t site) {
   Register();
   const uint64_t call = ++local.calls[work];
   // Count each call but time only 1/64 DSP batches and 1/256 decoder calls.
-  const uint64_t mask = work >= XmaWork ? 255 : 63;
+  const uint64_t mask = (work == XmaWork || work == XmaDecode) ? 255 : 63;
   if ((call & mask) != 1)
     return {};
   return {Cpu(),
