@@ -43,6 +43,7 @@
 #include "native_geometry_retirement.h"
 #include "native_immutable_bindings.h"
 #include "native_preparation_task.h"
+#include "native_p37_queue_signals.h"
 #include "native_constant_projection.h"
 #include "native_masked_constants.h"
 #include "native_snapshot_pages.h"
@@ -336,7 +337,28 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint64_t generation = 0;
     xenos::xe_gpu_texture_fetch_t fetch{};
     TextureInfo info{};
+#ifdef THEFT4_DIRECT_METAL_BACKEND
+    // The bytes can outlive this generation through an admitted Metal plan.
+    // The upload does not hold the guest resource itself alive.
+    std::shared_ptr<const std::vector<uint8_t>> shared_payload;
+#else
     std::vector<uint8_t> payload;
+#endif
+    const std::vector<uint8_t>& Payload() const {
+#ifdef THEFT4_DIRECT_METAL_BACKEND
+      static const std::vector<uint8_t> empty;
+      return shared_payload ? *shared_payload : empty;
+#else
+      return payload;
+#endif
+    }
+    void SetPayload(std::vector<uint8_t> bytes) {
+#ifdef THEFT4_DIRECT_METAL_BACKEND
+      shared_payload = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+#else
+      payload = std::move(bytes);
+#endif
+    }
     std::vector<MipLevel> mip_levels;
     NativeTextureOrigin origin = NativeTextureOrigin::kGuestSnapshot;
     uint64_t virtual_lifetime = 0;
@@ -1943,9 +1965,10 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
       const std::shared_ptr<const EnvironmentalDataV1>&,std::string& error,bool diagnostic_scan=false);
   bool PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>,
       const xenos::xe_gpu_texture_fetch_t&,const NativeMetalFrameState&,
-      theft4::render::HostFetch&,std::string& error);
+      const theft4::render::BackendCapabilities&,theft4::render::HostFetch&,std::string& error);
   bool PrepareNativeMetalDraw(const NativeCommand&, const NativeRenderingTarget&,
-      const NativeMetalFrameState&, theft4::render::FrameDraw&, std::string& error);
+      const NativeMetalFrameState&,const theft4::render::BackendCapabilities&,
+      theft4::render::FrameDraw&,std::string& error);
   void ResetNativeMetalFrontend(bool clear_registrations=false);
   void ProcessNativeMetalVirtualRegistration(NativeCommand&);
   void EraseNativeMetalVirtualRegistration(uint32_t handle);
@@ -1955,7 +1978,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::unique_ptr<ui::Presenter> presenter_;
 
   std::mutex render_mutex_;
-  std::condition_variable render_condition_;
+  NativeP37QueueSignals render_condition_;
   std::pmr::synchronized_pool_resource snapshot_pool_;
   NativeSnapshotPages<NativePipelineState, 64> pipeline_snapshot_pages_;
 #ifdef THEFT4_LAB_BUILD
@@ -2006,7 +2029,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   // PublishFrame until it returns; GPU frame-resource ownership is independent.
   const uint32_t cpu_present_admission_limit_;
   uint32_t queued_title_presents_ = 0;
-  bool producer_waiting_ = false;
+  // Counted under render_mutex_: one submitter must not clear another's wait.
+  size_t waiting_producers_ = 0;
   uint64_t diagnostic_submit_sequence_ = 0;
   uint32_t diagnostic_producer_epoch_ = 1;
   std::atomic<bool> render_worker_running_{false};

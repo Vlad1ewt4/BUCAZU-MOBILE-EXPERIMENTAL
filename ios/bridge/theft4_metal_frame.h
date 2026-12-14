@@ -1,6 +1,7 @@
 #pragma once
 #include "theft4_frame_plan.h"
 #include "theft4_metal_plan.h"
+#include <functional>
 
 namespace theft4::metal {
 struct FrameTiming {
@@ -10,6 +11,8 @@ struct FrameTiming {
   uint64_t commands=0,draws=0,pipelines_created=0,buffers_created=0,textures_created=0,uploaded_bytes=0;
   uint64_t render_passes=0,image_copies=0;
   uint64_t avoided_attachment_stores=0,avoided_attachment_loads=0,native_identity_copies=0;
+  uint64_t avoided_color_copies=0,avoided_color_resolves=0;
+  uint64_t avoided_draw_passes=0,avoided_draws=0,avoided_depth_copies=0,avoided_resolves=0;
   uint64_t binding_storage_reuses=0,binding_storage_fresh=0,avoided_clear_passes=0;
   EncoderStats encoder;
   PipelineCompilationStats compilation;
@@ -35,6 +38,13 @@ class FrameAdapter {
   Receipt SubmitAndPresent(const std::shared_ptr<const render::FramePlan>&,
                            render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
                            render::SurfaceContents* published=nullptr,bool profile_gpu=false);
+  // Synchronous worker callback, never retained by the frame or GPU.
+  struct AdmissionGate {
+    std::function<bool(id<CAMetalDrawable> __strong&,std::string&)> acquire;
+    render::IndexRangeCache* indices=nullptr;
+  };
+  Receipt SubmitDeferred(const std::shared_ptr<const render::FramePlan>&,render::SurfaceKey,
+                         const AdmissionGate&,std::string&,render::SurfaceContents*,bool profile_gpu);
   id<MTLTexture> Output(const render::FramePlan&,std::string& error);
   // Retrieve a defined GPU alias of a retained frame allocation. This never
   // uploads pixels or creates a new backing allocation.
@@ -45,13 +55,14 @@ class FrameAdapter {
   ResourceCacheStats ImmutableStats() const;
   size_t PipelineCount() const;
  private:
+  size_t RetireAfterAdmission(bool bounded,bool* invalidated);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   template<bool Diagnostics> Receipt SubmitFrameImpl(const std::shared_ptr<const render::FramePlan>&,
                       render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
-                      render::SurfaceContents* published,bool profile_gpu);
+                      render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate=nullptr);
   Receipt SubmitFrame(const std::shared_ptr<const render::FramePlan>&,
                       render::SurfaceKey,id<CAMetalDrawable>,std::string& error,
-                      render::SurfaceContents* published,bool profile_gpu);
+                      render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate=nullptr);
 };
 }

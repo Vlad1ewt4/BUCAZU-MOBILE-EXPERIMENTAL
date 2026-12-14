@@ -256,6 +256,11 @@ static UISegmentedControl *ChoiceControl(NSArray<NSString *> *items, NSString *i
     }
 
     NSMutableArray<UIView *> *graphicsRows = [NSMutableArray new];
+    _frameLimit = ChoiceControl(@[@"30 FPS", @"60 FPS"], @"frameLimit", @"Frame rate limit",
+        @"Maximum game frame rate. The selected limit applies on the next launch.");
+    _frameLimit.selectedSegmentIndex = 0;
+    [graphicsRows addObject:[self choice:@"FRAME RATE LIMIT"
+        detail:@"Maximum game frame rate. Applies on the next launch." control:_frameLimit]];
 #ifdef THEFT4_DIRECT_METAL_DEFAULT
     _sharpening = [UISlider new];
     _sharpening.minimumValue = 0;

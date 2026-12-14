@@ -54,6 +54,23 @@ static void CompactPacketChecks(){
   assert(std::all_of(inspect.begin(),inspect.end(),[](const auto& v){return !v;}));
   assert(empty.AllocatedBytes()==0); // Inspecting the static-image path stays allocation-free.
   empty.Set(4,r::SurfaceView{{91,1},0,0,r::Aspect::Color});
+  assert(inspect.Mask()==(1u<<4)&&inspect.AllocatedBytes()<sizeof(r::ProducedViews::Values));
+  {
+    r::ProducedViews sparse;
+    auto& retained=sparse[25];
+    retained=r::SurfaceView{{42,1},0,0,r::Aspect::Color};
+    const auto small=sparse.AllocatedBytes();
+    for(unsigned i:{3u,17u,22u})sparse.Set(i,*retained);
+    assert(sparse.AllocatedBytes()==small);
+    for(uint32_t i=0;i<r::kFetchCount;++i)sparse.Set(i,*retained);
+    assert(sparse.Mask()==(1u<<r::kFetchCount)-1&&sparse.AllocatedBytes()>small);
+    auto copy=sparse;
+    retained.reset();
+    assert(!(sparse.Mask()&(1u<<25))&&copy[25]->surface.id==42);
+    for(uint32_t i=0;i<r::kFetchCount;++i)sparse.Set(i,std::nullopt);
+    assert(!sparse.HasViews()&&copy.HasViews());
+    retained=copy[25];assert(sparse.Mask()==(1u<<25));
+  }
   auto copied=empty;copied[4]->surface.generation=2;
   assert(inspect[4]->surface.generation==1&&copied[4]->surface.generation==2);
   auto assigned=r::ProducedViews{};assigned=copied;assigned[4]->level=1;

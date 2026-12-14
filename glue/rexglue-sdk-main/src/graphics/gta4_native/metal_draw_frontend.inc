@@ -38,46 +38,55 @@ const std::shared_ptr<const theft4::render::Bytes>& Gta4NativeGraphicsSystem::Pr
 
 bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
     NativeResourceView<NativeTextureResource> resource_view,const xenos::xe_gpu_texture_fetch_t& fetch,
-    const NativeMetalFrameState& frame_state,theft4::render::HostFetch& output,std::string& error) {
+    const NativeMetalFrameState& frame_state,const theft4::render::BackendCapabilities& caps,
+    theft4::render::HostFetch& output,std::string& error) {
   namespace r=theft4::render;
   const auto reject=[&](const char* reason){error=reason;return false;};
   if(!native_metal_frame_||!frame_backend_)return reject("Metal fetch CPU state unavailable");
-  const auto caps=frame_backend_->Capabilities();output={};
-  struct FetchPacket {r::Fetch fetch;std::optional<r::SampledSurfaceView> produced;} packet;
-  const auto make_bytes=[&](std::span<const uint8_t> data,std::array<uint64_t,4> conversion)->std::shared_ptr<const r::Bytes> {
-    if(data.empty()||data.size()>64*1024*1024)return {};
-    auto bytes=std::make_shared<r::Bytes>();bytes->generation=++next_native_metal_allocation_;
-    bytes->conversion=conversion;bytes->value.assign(data.begin(),data.end());return bytes;
-  };
-    const auto resource=resource_view.Share();std::shared_ptr<NativeTextureImage> metadata;
+  output={};
+  r::HostFetch packet;
+    const auto* resource=resource_view.get();
+    // The draw's owner page and the frame's texture caches stay live throughout
+    // this lookup, so a memo hit can borrow the source and its metadata.
+    NativeTextureImage* metadata=nullptr;
     if(resource) {
       if(resource->gpu_produced) {
         const auto found=frame_state.textures.find(resource->generation);
         if(found==frame_state.textures.end())return reject("Metal GPU-produced fetch allocation missing");
-        metadata=found->second.description;const auto& surface=*found->second.owner;
-        r::SampledSurfaceView view;view.surface=surface.key;view.kind=surface.kind;
-        view.levels=surface.levels;view.slices=r::SurfaceSlices(surface);
-        view.aspect=r::SupportsAspect(surface.format,r::Aspect::Depth)?r::Aspect::Depth:r::Aspect::Color;
-        const auto& channels=metadata->view_components;
-        const std::array components{channels.r,channels.g,channels.b,channels.a};
-        for(size_t c=0;c<4;++c) {
-          if(components[c]<VK_COMPONENT_SWIZZLE_IDENTITY||components[c]>VK_COMPONENT_SWIZZLE_A)
-            return reject("Metal produced fetch channel mapping invalid");
-          view.swizzle[c]=components[c]==VK_COMPONENT_SWIZZLE_IDENTITY?r::Swizzle(uint32_t(r::Swizzle::Red)+c):
-              r::Swizzle(uint32_t(components[c])-1);
+        const auto& record=found->second;
+        metadata=record.description.get();
+        if(!record.sampled_view) {
+          const auto& surface=*record.owner;
+          r::SampledSurfaceView view;view.surface=surface.key;view.kind=surface.kind;
+          view.levels=surface.levels;view.slices=r::SurfaceSlices(surface);
+          view.aspect=r::SupportsAspect(surface.format,r::Aspect::Depth)?r::Aspect::Depth:r::Aspect::Color;
+          const auto& channels=metadata->view_components;
+          const std::array components{channels.r,channels.g,channels.b,channels.a};
+          for(size_t c=0;c<4;++c) {
+            if(components[c]<VK_COMPONENT_SWIZZLE_IDENTITY||components[c]>VK_COMPONENT_SWIZZLE_A)
+              return reject("Metal produced fetch channel mapping invalid");
+            view.swizzle[c]=components[c]==VK_COMPONENT_SWIZZLE_IDENTITY?r::Swizzle(uint32_t(r::Swizzle::Red)+c):
+                r::Swizzle(uint32_t(components[c])-1);
+          }
+          record.sampled_view=view;
         }
-        packet.produced=view;
+        packet.produced=record.sampled_view;
       } else {
       auto found=native_metal_frame_->images.find(resource->generation);
       if(found!=native_metal_frame_->images.end()&&!found->second.resource.expired()) {
         native_metal_frame_->images.Touch(found);
-        packet.fetch.image=found->second.owner;metadata=found->second.description;found->second.used=next_native_metal_sequence_;
+        packet.image=found->second.owner;metadata=found->second.description.get();found->second.used=next_native_metal_sequence_;
       } else {
+        const light::Stage preparation(light::MetalStaticImageTicks);
+        light::Add(light::MetalStaticImageMisses,1);
         VkFormat format=ConvertTextureFormat(resource->info.format);
         if(format==VK_FORMAT_UNDEFINED||format==VK_FORMAT_D24_UNORM_S8_UINT||format==VK_FORMAT_D32_SFLOAT_S8_UINT)
           return reject("Metal static texture format unavailable");
-        std::span<const uint8_t> payload=resource->payload;
+        std::span<const uint8_t> payload=resource->Payload();
+        std::vector<uint8_t> converted_payload;
+        std::shared_ptr<const std::vector<uint8_t>> cached_payload;
         std::vector<r::source::TextureUploadMip> mips;
+        mips.reserve(resource->mip_levels.size());
         for(const auto& m:resource->mip_levels)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
             m.layer_count,m.buffer_row_length,m.buffer_image_height,m.payload_offset,m.payload_size});
 #ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
@@ -86,6 +95,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         const char* setting=std::getenv("THEFT4_ASTC_ENABLED");const bool astc=setting&&std::strcmp(setting,"1")==0;
         if(bc&&(!caps.bc_textures||astc)) {
           std::vector<theft4::astc::Mip> input_mips;
+          input_mips.reserve(mips.size());
           for(const auto& m:mips)input_mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,m.layer_count,
               m.buffer_row_length,m.buffer_image_height,size_t(m.payload_offset),size_t(m.payload_size)});
           const auto bc_format=format==VK_FORMAT_BC1_RGBA_UNORM_BLOCK?theft4::astc::BcFormat::kBc1:
@@ -93,11 +103,30 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
           theft4::astc::Input input{bc_format,resource->content_hash,resource->info.width+1,resource->info.height+1,payload,input_mips};
           const char* root=std::getenv("THEFT4_ASTC_PREPARATION_ROOT");
           theft4::astc::BackendPolicy policy{caps.bc_textures,astc,caps.astc_textures,true,root?std::filesystem::path(root):std::filesystem::path()};
-          if(!theft4::astc::PrepareForBackend(input,policy,prepared,&error))return false;
+          policy.share_cached_astc=true;
+          {
+            const light::Stage compatibility(light::MetalBcCompatibilityTicks);
+            if(!theft4::astc::PrepareForBackend(input,policy,prepared,&error))return false;
+          }
+          switch(prepared.outcome) {
+            case theft4::astc::PreparationOutcome::AstcCacheHit:light::Add(light::MetalAstcCacheHits,1);break;
+            case theft4::astc::PreparationOutcome::AstcEncoded:light::Add(light::MetalAstcEncodes,1);break;
+            case theft4::astc::PreparationOutcome::RgbaFallback:light::Add(light::MetalRgbaFallbacks,1);break;
+            case theft4::astc::PreparationOutcome::RgbaControl:light::Add(light::MetalRgbaConversions,1);break;
+            case theft4::astc::PreparationOutcome::BcDirect:break;
+          }
           if(prepared.storage!=theft4::astc::PayloadStorage::OriginalBc) {
             format=prepared.storage==theft4::astc::PayloadStorage::Astc4x4?VK_FORMAT_ASTC_4x4_UNORM_BLOCK:VK_FORMAT_R8G8B8A8_UNORM;
-            payload=prepared.converted.payload;mips.clear();
-            for(const auto& m:prepared.converted.mips)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
+            if(prepared.borrowed) {
+              // Aliasing ownership keeps the entire checked upload alive after LRU eviction.
+              cached_payload={prepared.borrowed,&prepared.borrowed->payload};
+              payload=*cached_payload;
+            } else {
+              converted_payload=std::move(prepared.converted.payload);
+              payload=converted_payload;
+            }
+            mips.clear();
+            for(const auto& m:prepared.View().mips)mips.push_back({m.level,m.width,m.height,m.depth,m.base_array_layer,
                 m.layer_count,m.buffer_row_length,m.buffer_image_height,m.payload_offset,m.payload_size});
           }
         }
@@ -108,38 +137,91 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
         PreparedNativeTextureDescription description;
         NativeTextureCapabilities tcaps{caps.max_image_dimension_2d,true,true,
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT};
-        if(!PrepareNativeTextureDescription(NativeResourceView<NativeTextureResource>(resource),format,nullptr,tcaps,description,error,&frame_state.reflections,&frame_state.virtuals))return false;
-        auto image=std::make_shared<r::Image>();const auto& m=*description.image;
+        if(!PrepareNativeTextureDescription(resource_view,format,nullptr,tcaps,description,error,&frame_state.reflections,&frame_state.virtuals))return false;
+        r::Image candidate;const auto& m=*description.image;
         r::source::SampledImageDescription sampled{m.format,m.view_type,m.view_components,m.width,m.height,
             m.view_type==VK_IMAGE_VIEW_TYPE_3D?resource->info.depth+1:1,
             m.view_type==VK_IMAGE_VIEW_TYPE_2D_ARRAY?resource->info.depth+1:1,m.mip_levels};
-        if(!r::source::DecodeImageUpload(sampled,mips,payload.size(),*image,error))return false;
-        image->source=make_bytes(payload,{uint64_t(format),m.width,m.height,m.mip_levels});
-        if(!image->source)return reject("Metal static image packet allocation failed");
-        metadata=std::shared_ptr<NativeTextureImage>(std::move(description.image));metadata->source.reset();
-        native_metal_frame_->images.Store(resource->generation,{NativeResourceView<NativeTextureResource>(resource).Share(),image,metadata,next_native_metal_sequence_});
-        packet.fetch.image=std::move(image);
+        if(!r::source::DecodeImageUpload(sampled,mips,payload.size(),candidate,error))return false;
+        if(payload.empty()||payload.size()>64*1024*1024)return reject("Metal static image packet allocation failed");
+        const std::array<uint64_t,4> conversion{uint64_t(format),m.width,m.height,m.mip_levels};
+        auto& image_memo=native_metal_frame_->image_memo;
+        if(!image_memo&&payload.size()<=NativeMetalFrameState::ImageMemo::kMaxBytes)
+          image_memo=std::make_unique<NativeMetalFrameState::ImageMemo>();
+        std::shared_ptr<const r::Image> image;
+        if(image_memo) image=image_memo->Find(resource->content_hash,candidate,payload,conversion);
+        if(!image) {
+          auto bytes=std::make_shared<r::Bytes>();
+          bytes->generation=++next_native_metal_allocation_;
+          bytes->conversion=conversion;
+          if(cached_payload)bytes->shared_value=std::move(cached_payload);
+          else if(!converted_payload.empty())bytes->value=std::move(converted_payload);
+          else bytes->shared_value=resource->shared_payload;
+          light::Add(light::MetalStaticImageBytes,bytes->Data().size());
+          candidate.source=std::move(bytes);
+          image=std::make_shared<r::Image>(std::move(candidate));
+          if(image_memo)image_memo->Remember(resource->content_hash,image);
+        }
+        auto description_owner=std::shared_ptr<NativeTextureImage>(std::move(description.image));
+        metadata=description_owner.get();metadata->source.reset();
+        native_metal_frame_->images.Store(resource->generation,
+            {resource_view.Share(),image,std::move(description_owner),next_native_metal_sequence_});
+        packet.image=std::move(image);
       }
       }
     }
-    // Borrow the original resource only during CPU font/material sampler policy;
-    // the image cache itself does not keep retired guest snapshots alive.
-    if(metadata)metadata->source=NativeResourceView<NativeTextureResource>(resource).Share();
-    const auto unborrow=MakeScopeExit([&]{if(metadata)metadata->source.reset();});
     const auto format=metadata?metadata->format:VK_FORMAT_R8G8B8A8_UNORM;
     const bool linear=caps.float32_filtering||(format!=VK_FORMAT_R32_SFLOAT&&format!=VK_FORMAT_R32G32_SFLOAT&&format!=VK_FORMAT_R32G32B32A32_SFLOAT);
-    NativeSamplerKey sampler_key;VkSamplerCreateInfo sampler_info;r::Sampler sampler;
-    if(!PrepareNativeSampler(fetch,metadata.get(),
-        {caps.mirror_clamp_to_edge,true,float(caps.maximum_anisotropy)},linear,sampler_key,sampler_info)||
-        !r::source::DecodeSampler(sampler_info,sampler,error))return reject("Metal effective sampler preparation failed");
-    if(auto i=native_metal_frame_->samplers.find(sampler);i!=native_metal_frame_->samplers.end())packet.fetch.sampler=i->second;
-    else {
-      if(native_metal_frame_->samplers.size()>=2048)native_metal_frame_->samplers.clear();
-      packet.fetch.sampler=std::make_shared<const r::Sampler>(sampler);
-      native_metal_frame_->samplers.emplace(sampler,packet.fetch.sampler);
+    const bool font=metadata&&resource&&resource->vector_font_replacement;
+    const bool material=metadata&&metadata->aspect==VK_IMAGE_ASPECT_COLOR_BIT&&metadata->mip_levels>1&&
+        !metadata->is_reflection&&resource&&!resource->gpu_produced&&!font;
+    const bool trace=(font&&ShouldTraceVectorFonts())||
+        (material&&linear&&(texture_filtering_trace_pending_||anisotropic_filtering_trace_pending_));
+    NativeMetalFrameState::SamplerRequest request{};
+    NativeMetalFrameState::SamplerMemoEntry* memo_entry=nullptr;
+    auto& memo=native_metal_frame_->sampler_memo;
+    if(!trace&&(!metadata||metadata->mip_levels)) {
+      // Image addresses, swizzle, and shader LOD bias do not enter the Metal
+      // sampler. Use the same clamp and LOD rules as PrepareNativeSampler.
+      xenos::ClampMode clamp_u,clamp_v,clamp_w;
+      texture_util::GetClampModesForDimension(fetch,clamp_u,clamp_v,clamp_w);
+      uint32_t min_lod,max_lod;
+      texture_util::GetSubresourcesFromFetchConstant(fetch,nullptr,nullptr,nullptr,nullptr,nullptr,&min_lod,&max_lod);
+      const uint32_t clamps=uint32_t(clamp_u)|(uint32_t(clamp_v)<<3)|(uint32_t(clamp_w)<<6);
+      const uint32_t filters=uint32_t(fetch.min_filter)|(uint32_t(fetch.mag_filter)<<2)|
+          (uint32_t(fetch.mip_filter)<<4)|(uint32_t(fetch.aniso_filter)<<6)|(uint32_t(fetch.border_color)<<9);
+      const uint32_t traits=uint32_t(bool(metadata))|(uint32_t(font)<<1)|(uint32_t(material)<<2)|
+          (uint32_t(linear)<<3)|(uint32_t(caps.mirror_clamp_to_edge)<<4);
+      request={clamps,filters,min_lod,max_lod,metadata?metadata->mip_levels:0u,
+          traits,std::bit_cast<uint32_t>(float(caps.maximum_anisotropy))};
+      if(!memo)memo=std::make_unique<NativeMetalFrameState::SamplerMemo>();
+      const auto hash=XXH3_64bits(request.data(),sizeof(request));
+      memo_entry=&(*memo)[hash&(memo->size()-1)];
+      if(memo_entry->request==request)packet.sampler=memo_entry->sampler;
+    }
+    if(!packet.sampler) {
+      // The legacy policy borrows this owner for font and material decisions.
+      // The memo contains only immutable sampler descriptors.
+      if(metadata)metadata->source=resource_view.Share();
+      const auto unborrow=MakeScopeExit([&]{if(metadata)metadata->source.reset();});
+      NativeSamplerKey sampler_key;VkSamplerCreateInfo sampler_info;r::Sampler sampler;
+      if(!PrepareNativeSampler(fetch,metadata,
+          {caps.mirror_clamp_to_edge,true,float(caps.maximum_anisotropy)},linear,sampler_key,sampler_info)||
+          !r::source::DecodeSampler(sampler_info,sampler,error))return reject("Metal effective sampler preparation failed");
+      auto& samplers=native_metal_frame_->samplers;
+      if(auto i=samplers.find(sampler);i!=samplers.end())packet.sampler=i->second;
+      else {
+        if(samplers.size()>=2048) {
+          samplers.clear();
+          if(memo)memo->fill({});
+        }
+        packet.sampler=std::make_shared<const r::Sampler>(sampler);
+        samplers.emplace(sampler,packet.sampler);
+      }
+      if(memo_entry)*memo_entry={request,packet.sampler};
     }
 
-  output.produced=packet.produced;output.image=packet.fetch.image;output.sampler=packet.fetch.sampler;
+  output=std::move(packet);
   error.clear();return true;
 }
 
@@ -147,13 +229,13 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalFetch(
 // immutable CPU snapshots; it never creates or reads Vulkan driver objects.
 bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     const NativeCommand& command,const NativeRenderingTarget& target,
-    const NativeMetalFrameState& frame_state,theft4::render::FrameDraw& output,std::string& error) {
+    const NativeMetalFrameState& frame_state,const theft4::render::BackendCapabilities& caps,
+    theft4::render::FrameDraw& output,std::string& error) {
   namespace r=theft4::render;
   const auto reject=[&](const char* reason){error=reason;return false;};
   if(!frame_backend_ || !native_metal_frame_ || !command.pipeline_state || !command.shader_state)
     return reject("Metal draw CPU state unavailable");
   const auto& state=*command.pipeline_state;const auto& fixed=command.fixed_function_state;
-  const auto caps=frame_backend_->Capabilities();
   uint32_t primitive=0,first=0,count=0,up_stride=0,start_index=0,marker=0;
   int32_t base_vertex=0;bool indexed=false,restart=false;
   if(command.type==CommandType::kDrawPrimitive) {
@@ -262,7 +344,10 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     std::array<bool,kVertexStreamCount> required{};
     std::array<std::shared_ptr<const NativeMetalVertexConversion>,kVertexStreamCount> vertex_conversions{};
     if(!GetRequiredVertexStreams(state,required))return reject("Metal required vertex streams unavailable");
+    static_assert(kVertexStreamCount<=32);
+    uint32_t required_mask=0;
     for(uint32_t stream=0;stream<kVertexStreamCount;++stream)if(required[stream]) {
+      required_mask|=uint32_t{1}<<stream;
       auto plan=BuildNativeMetalVertexConversionPlan(*state.vertex_declaration_resource,
           *state.vertex_shader_resource,stream,up_stride?up_stride:state.vertex_streams[stream].stride,
           GetVertexElement16BitComponentCount,ConvertVertexUsageToLocation);
@@ -271,17 +356,18 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
       auto found=recipes.find(*plan);
       if(found!=recipes.end())vertex_conversions[stream]=found->second;
       else if(recipes.size()<4096) {
-        auto recipe=std::make_shared<NativeMetalVertexConversion>();
-        recipe->plan=*plan;recipe->identity=++next_native_metal_allocation_;
+        auto recipe=std::make_shared<NativeMetalVertexConversion>(*plan,++next_native_metal_allocation_);
         vertex_conversions[stream]=recipe;recipes.emplace(*plan,std::move(recipe));
       }
     }
     auto constant_layout=NativeShaderConstantLayout::Prepare(
         state.vertex_shader_resource->constant_usage,
         state.pixel_shader_resource?&state.pixel_shader_resource->constant_usage:nullptr);
+    const bool needs_default=std::any_of(draw.pipeline.attributes.begin(),draw.pipeline.attributes.end(),
+        [](const auto& attribute){return attribute.stream==kDefaultVertexBinding;});
     native_metal_frame_->pipelines.Store(cpu_key,NativeMetalFrameState::PipelineTemplate{
         draw.pipeline,draw.primitive,draw.cull,draw.clockwise,draw.lines,draw.depth_clamp,
-        draw.primitive_restart,std::move(vertex_conversions),std::move(constant_layout)});
+        draw.primitive_restart,std::move(vertex_conversions),std::move(constant_layout),required_mask,needs_default});
     pipeline_template=&native_metal_frame_->pipelines.find(cpu_key)->second;
     if(!theft4_retail_mode())++native_metal_frame_->pipeline_misses;
   }
@@ -448,8 +534,14 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     auto bytes=std::make_shared<r::Bytes>();bytes->generation=++next_native_metal_allocation_;
     bytes->conversion={state.vertex_declaration_resource->content_hash,state.vertex_shader_resource->hash,0,up_stride};
     bytes->value.resize(size_t(count)*up_stride);
-    ConvertGuestVertexPayload(bytes->value.data(),command.payload.data(),bytes->value.size(),
-        *state.vertex_declaration_resource,*state.vertex_shader_resource,0,0,up_stride);
+    const auto& recipe=pipeline_template->vertex_conversions[0];
+    if(recipe&&(!recipe->plan.count||recipe->plan.stride==up_stride)) {
+      ConvertNativeMetalVertexPayload(bytes->value.data(),command.payload.data(),bytes->value.size(),
+          recipe->plan,0,&recipe->shuffle);
+    } else {
+      ConvertGuestVertexPayload(bytes->value.data(),command.payload.data(),bytes->value.size(),
+          *state.vertex_declaration_resource,*state.vertex_shader_resource,0,0,up_stride);
+    }
     if(primitive==8) {
       std::vector<r::FloatVertexField> fields;uint32_t position=UINT32_MAX;
       for(const auto& element:state.vertex_declaration_resource->elements)if(element.stream==0) {
@@ -464,9 +556,9 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     }
     draw.vertices[0]={bytes,0,bytes->value.size()};
   } else {
-    std::array<bool,kVertexStreamCount> streams{};
-    if(!GetRequiredVertexStreams(state,streams))return reject("Metal required vertex streams unavailable");
-    for(uint32_t stream=0;stream<kVertexStreamCount;++stream)if(streams[stream]) {
+    // Only the declaration/shader selects streams. Bindings and bounds stay per draw.
+    for(auto bits=pipeline_template->required_streams;bits;bits&=bits-1) {
+      const uint32_t stream=std::countr_zero(bits);
       const auto& resource=command.vertex_buffers[stream];const auto& binding=state.vertex_streams[stream];
       if(!resource)return reject("Metal converted vertex source missing");
       const auto& conversion=pipeline_template->vertex_conversions[stream];
@@ -478,8 +570,7 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
       draw.vertices[stream]={bytes,binding.offset,bytes->value.size()-binding.offset};
     }
   }
-  if(std::any_of(draw.pipeline.attributes.begin(),draw.pipeline.attributes.end(),
-      [](const auto& attribute){return attribute.stream==kDefaultVertexBinding;})) {
+  if(pipeline_template->needs_default_vertex) {
     static const auto defaults=[] {
       auto bytes=std::make_shared<r::Bytes>();bytes->generation=1;bytes->conversion={0x44454641554c54ull};
       bytes->value.resize(kNativeDefaultVertexRecordSize);return std::shared_ptr<const r::Bytes>(bytes);
@@ -495,9 +586,9 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
       const auto& owner=PrepareNativeMetalIndexPayload(resource.get(),index32);
       if(!owner)return reject("Metal rectangle index conversion failed");
       const auto& host=owner->value;
-      for(uint32_t i=0;i<count;++i) {
-        if(index32)std::memcpy(&selected[i],host.data()+(size_t(start_index)+i)*4,4);
-        else {uint16_t value;std::memcpy(&value,host.data()+(size_t(start_index)+i)*2,2);selected[i]=value;}
+      if(index32)std::memcpy(selected.data(),host.data()+size_t(start_index)*4,size_t(count)*4);
+      else for(uint32_t i=0;i<count;++i) {
+        uint16_t value;std::memcpy(&value,host.data()+(size_t(start_index)+i)*2,2);selected[i]=value;
       }
     } else {
       if(uint64_t(first)+count>uint64_t(UINT32_MAX)+1)return reject("Metal rectangle first vertex overflow");
@@ -523,8 +614,11 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
     std::vector<std::vector<uint8_t>> expanded;
     if(!r::ExpandGuestRectangleStreams(inputs,selected,indexed?base_vertex:0,expanded,error))return false;
     for(size_t i=0;i<slots.size();++i) {
-      auto bytes=make_bytes(expanded[i],{primitive,slots[i],count,uint32_t(base_vertex)});
-      if(!bytes)return reject("Metal rectangle vertex packet allocation failed");
+      if(expanded[i].empty()||expanded[i].size()>64*1024*1024)
+        return reject("Metal rectangle vertex packet allocation failed");
+      auto bytes=std::make_shared<r::Bytes>();bytes->generation=++next_native_metal_allocation_;
+      bytes->conversion={primitive,slots[i],count,uint32_t(base_vertex)};
+      bytes->value=std::move(expanded[i]);
       draw.vertices[slots[i]]={bytes,0,bytes->value.size()};
     }
     count=count/3*4;first=0;indexed=false;base_vertex=0;draw.base_vertex=0;
@@ -554,8 +648,10 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
         bytes=found->second.owner;found->second.used=next_native_metal_sequence_;native_metal_frame_->buffers.Touch(found);
       } else {
         std::vector<uint32_t> input(count),expanded;
-        for(uint32_t i=0;i<count;++i)if(index32)std::memcpy(&input[i],selected.data()+i*4,4);
-          else {uint16_t v;std::memcpy(&v,selected.data()+i*2,2);input[i]=v;}
+        if(index32)std::memcpy(input.data(),selected.data(),selected.size());
+        else for(uint32_t i=0;i<count;++i) {
+          uint16_t v;std::memcpy(&v,selected.data()+size_t(i)*2,2);input[i]=v;
+        }
         r::Primitive topology;
         if(!r::ExpandGuestIndices(primitive,input,restart,marker,topology,expanded,error))return false;
         if(expanded.empty()){output={};error.clear();return true;}
@@ -598,10 +694,12 @@ bool Gta4NativeGraphicsSystem::PrepareNativeMetalDraw(
   r::FrameDraw result;
   const uint32_t used=state.vertex_shader_resource->used_texture_mask|
       (state.pixel_shader_resource?state.pixel_shader_resource->used_texture_mask:0);
-  for(uint32_t slot=0;slot<kTextureStageCount;++slot)if(used&(1u<<slot)) {
+  static_assert(kTextureStageCount < 32);
+  for(uint32_t slots=used&((1u<<kTextureStageCount)-1);slots;slots&=slots-1) {
+    const uint32_t slot=std::countr_zero(slots);
     r::HostFetch fetch;if(!PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>(command.textures[slot]),
-        command.texture_fetches[slot],frame_state,fetch,error))return false;
-    draw.fetches[slot].image=fetch.image;draw.fetches[slot].sampler=fetch.sampler;
+        command.texture_fetches[slot],frame_state,caps,fetch,error))return false;
+    draw.fetches[slot]={std::move(fetch.image),std::move(fetch.sampler)};
     result.produced.Set(slot,fetch.produced);
   }
   phase(timing.fetches);

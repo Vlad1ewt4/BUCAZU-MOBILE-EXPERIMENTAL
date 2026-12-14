@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct Mip {
   uint32_t buffer_image_height = 0;
   size_t payload_offset = 0;
   size_t payload_size = 0;
+  bool operator==(const Mip&) const = default;
 };
 
 struct Input {
@@ -50,6 +52,8 @@ struct BackendPolicy {
   bool astc_supported = false;
   bool rgba8_supported = true;
   std::filesystem::path preparation_root;
+  // Opt in only when the backend can retain immutable shared uploads.
+  bool share_cached_astc = false;
 };
 enum class PayloadStorage { OriginalBc, Astc4x4, Rgba8 };
 enum class PreparationOutcome { BcDirect, AstcCacheHit, AstcEncoded, RgbaControl, RgbaFallback };
@@ -61,6 +65,8 @@ struct BackendPayload {
   Prepared converted;
   uint64_t elapsed_ms = 0;
   std::string fallback_reason;
+  std::shared_ptr<const Prepared> borrowed;
+  const Prepared& View() const { return borrowed ? *borrowed : converted; }
 };
 // Transactional: failure leaves the preceding payload untouched. BC-supported
 // devices with preparation disabled reuse their source without conversion or I/O.
@@ -69,6 +75,8 @@ bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
 const char* OutcomeName(PreparationOutcome outcome);
 
 std::string TextureCacheKey(const Input& input);
+// Drop speculative retention only. Active Metal uploads retain their bytes.
+void TrimRuntimeUploads();
 // Read cache storage accounting before gameplay. No payloads are decoded or
 // converted; this avoids enumerating a prepared installation on its first miss.
 bool PrimeRuntimeCache(const std::filesystem::path& root, std::string* error);

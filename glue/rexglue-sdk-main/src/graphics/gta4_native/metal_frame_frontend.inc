@@ -18,7 +18,9 @@ struct Gta4NativeGraphicsSystem::NativeMetalFrameState {
                         bool depth_resolved=false;
                         std::set<std::pair<uint32_t,uint32_t>> resolved;
                         uint64_t content_serial=0,packed_source_serial=0;
-                        uint64_t virtual_lifetime=0,packed_allocation=0;};
+                        uint64_t virtual_lifetime=0,packed_allocation=0;
+                        // Derived from the current description and allocation on this worker.
+                        mutable std::optional<theft4::render::SampledSurfaceView> sampled_view;};
   // A handle can have several physical extent/sample variants. Placement
   // ownership identifies the current writer, independently of those allocations.
   NativeTransactionalMap<uint64_t,SurfaceRecord> surfaces;
@@ -50,7 +52,7 @@ struct Gta4NativeGraphicsSystem::NativeMetalFrameState {
     }
   };
   struct BufferSize {size_t operator()(const BytesRecord& e)const{return e.owner->value.size();}};
-  struct ImageSize {size_t operator()(const ImageRecord& e)const{return e.owner->source->value.size();}};
+  struct ImageSize {size_t operator()(const ImageRecord& e)const{return e.owner->source->Data().size();}};
   NativeIncrementalOwnerCache<std::array<uint64_t,8>,BytesRecord,BufferSize,BytesKeyHash> buffers;
   NativeBatchPayloadCache<std::array<uint64_t,8>,theft4::render::Bytes,BytesKeyHash> constant_packets;
   std::array<std::shared_ptr<const theft4::render::Bytes>,2> unused_constants;
@@ -71,6 +73,8 @@ struct Gta4NativeGraphicsSystem::NativeMetalFrameState {
     bool clockwise=false,lines=false,depth_clamp=false,primitive_restart=false;
     std::array<std::shared_ptr<const NativeMetalVertexConversion>,kVertexStreamCount> vertex_conversions{};
     NativeShaderConstantLayout constant_layout;
+    uint32_t required_streams=0;
+    bool needs_default_vertex=false;
   };
   struct PipelineCount {size_t operator()(const PipelineTemplate&)const{return 1;}};
   // Keep the same entry ceiling, but preserve warm templates when a new view
@@ -81,6 +85,17 @@ struct Gta4NativeGraphicsSystem::NativeMetalFrameState {
   // exact recipes, new layouts retain the legacy conversion path.
   std::map<NativeMetalVertexConversionPlan,std::shared_ptr<const NativeMetalVertexConversion>> vertex_conversions;
   std::map<theft4::render::Sampler,std::shared_ptr<const theft4::render::Sampler>> samplers;
+  using SamplerRequest = std::array<uint32_t,7>;
+  struct SamplerMemoEntry {
+    SamplerRequest request{};
+    std::shared_ptr<const theft4::render::Sampler> sampler;
+  };
+  // Keep lookup storage on the worker heap so each temporary frame state can
+  // transfer it without clearing or moving hundreds of entries.
+  using SamplerMemo = std::array<SamplerMemoEntry,512>;
+  std::unique_ptr<SamplerMemo> sampler_memo;
+  using ImageMemo = NativeMetalImageMemo<theft4::render::Image>;
+  std::unique_ptr<ImageMemo> image_memo;
   uint64_t pipeline_hits=0,pipeline_misses=0;
   struct DrawTiming {uint64_t pipeline=0,constants=0,vertices=0,indices=0,fetches=0,validate=0;};
   DrawTiming draw_timing;
@@ -139,6 +154,8 @@ void Gta4NativeGraphicsSystem::ResetNativeMetalFrontend(bool clear_registrations
     native_metal_frame_->shared_constants.Clear();native_metal_frame_->constant_arena.reset();
     native_metal_frame_->vertex_conversions.clear();
     native_metal_frame_->pipelines.clear();native_metal_frame_->samplers.clear();
+    native_metal_frame_->sampler_memo.reset();
+    native_metal_frame_->image_memo.reset();
     native_metal_frame_->projected_constants.reset();
     native_metal_frame_->virtual_journal.FinishBatch();
     native_metal_frame_->continuity.EndGuestFrame();
@@ -276,7 +293,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
         [&](const auto& record){retired_texture_views.insert(record.owner->key);});
   }
   if(!retired_texture_views.empty())
-    std::erase_if(native_metal_frame_->contents,[&](const auto& view){return retired_texture_views.contains(view.surface);});
+    for(const auto key:retired_texture_views)r::EraseSurfaceContents(native_metal_frame_->contents,key);
   retire_done=tick();
   native_metal_frame_->buffers.Sweep(512,[](const auto& entry){return entry.second.resource.expired();});
   native_metal_frame_->images.Sweep(128,[](const auto& entry){return entry.second.resource.expired();});
@@ -327,7 +344,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   const uint32_t supported_samples=((caps.sample_counts&(1u<<1))?1u:0u)|
       ((caps.sample_counts&(1u<<2))?2u:0u)|((caps.sample_counts&(1u<<4))?4u:0u);
   const auto forget_contents=[&](r::SurfaceKey key) {
-    std::erase_if(next.contents,[&](const auto& view){return view.surface==key;});
+    r::EraseSurfaceContents(next.contents,key);
   };
   const r::UtilityAllocator utility_for=[&](std::string_view role,uint32_t width,uint32_t height,r::Format format)
       ->std::shared_ptr<const r::Surface> {
@@ -378,7 +395,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     }
     const auto bucket=std::pair{descriptor.handle,depth};
     for(uint64_t id:next.surface_buckets[bucket]) {
-      auto& record=next.surfaces.at(id);const auto& owner=record.owner;
+      const auto& record=next.surfaces.Read(id);const auto& owner=record.owner;
       if(SurfaceDescriptorsEqual(record.descriptor,descriptor)&&owner->width==width&&
          owner->height==height&&owner->samples==samples&&record.virtual_lifetime==virtual_lifetime&&record.is_reflection==is_reflection&&
          (!is_reflection||SameNativeReflectionRegistration(record.reflection,reflection))) {
@@ -398,15 +415,19 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     record.is_reflection=is_reflection;record.reflection=reflection;
     next.surface_buckets[bucket].push_back(owner->key.id);retain(owner);return owner;
   };
+  const auto placement_owner_of=[&](const GuestSurfaceView& view)
+      ->const NativeMetalFrameState::PlacementOwner* {
+    const auto it=next.placements.find(GetGuestPlacementKey(view));
+    if(it==next.placements.end())return nullptr;
+    const auto surface=std::as_const(next.surfaces).find(it->second.surface);
+    return surface!=next.surfaces.end()&&surface->second.materialized_serial==it->second.serial?
+        &it->second:nullptr;
+  };
   const auto placement_owner=[&](const SurfaceDescriptor& descriptor,bool depth)
       ->const NativeMetalFrameState::PlacementOwner* {
     if(FindNativeReflectionSurface(reflections,descriptor,depth))return nullptr;
-    GuestSurfaceView view;if(!DecodeGuestSurfaceView(descriptor,depth,view))return nullptr;
-    const auto it=next.placements.find(GetGuestPlacementKey(view));
-    if(it==next.placements.end())return nullptr;
-    const auto surface=next.surfaces.find(it->second.surface);
-    return surface!=next.surfaces.end()&&surface->second.materialized_serial==it->second.serial?
-        &it->second:nullptr;
+    GuestSurfaceView view;
+    return DecodeGuestSurfaceView(descriptor,depth,view)?placement_owner_of(view):nullptr;
   };
   const auto resolve_placement_owner=[&](const SurfaceDescriptor& descriptor,bool depth)
       ->const NativeMetalFrameState::PlacementOwner* {
@@ -416,7 +437,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     const NativeMetalFrameState::PlacementOwner* latest=nullptr;
     for(const auto& [key,writer]:next.placements) {
       if(!NativeResolveSameRowLayout(key,requested))continue;
-      const auto found=next.surfaces.find(writer.surface);
+      const auto found=std::as_const(next.surfaces).find(writer.surface);
       if(found==next.surfaces.end()||found->second.is_reflection||
          found->second.materialized_serial!=writer.serial)continue;
       if(!latest||writer.serial>latest->serial)latest=&writer;
@@ -442,7 +463,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     }
   };
   const auto prepare_surface=[&](const std::shared_ptr<const r::Surface>& surface) {
-    auto& record=next.surfaces.at(surface->key.id);
+    const auto& record=next.surfaces.Read(surface->key.id);
     if(record.is_reflection)return true;
     const bool depth=r::SupportsAspect(surface->format,r::Aspect::Depth);
     GuestSurfaceView view;
@@ -450,7 +471,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     if(storage==NativeSurfaceStorage::PrivateTarget)return true;
     if(storage==NativeSurfaceStorage::Invalid||!DecodeGuestSurfaceView(record.descriptor,depth,view))
       return reject("Metal attachment storage descriptor invalid");
-    const auto* current=placement_owner(record.descriptor,depth);
+    const auto* current=placement_owner_of(view);
     if(!current) {forget_contents(surface->key);return true;}
     if(current->surface==surface->key.id)return true;
     // Save before retargeting the map. Both allocations remain retained by this
@@ -490,7 +511,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
       r::Attachment attachment;attachment.view=output_view;attachment.load=r::Load::Clear;attachment.store=r::Store::Store;
       r::Pass pass;pass.colors[0]=attachment;pass.commands.push_back(std::move(draw));r::AppendPass(*plan,std::move(pass));
     }
-    next.contents.insert(output_view);record.materialized_serial=writer.serial;
+    next.contents.insert(output_view);next.surfaces.at(surface->key.id).materialized_serial=writer.serial;
     next.placements[GetGuestPlacementKey(view)]={surface->key.id,writer.serial,view};return true;
   };
   const auto sample_override_for=[&](const NativeCommand& command) {
@@ -549,17 +570,22 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     if(attachment.load==r::Load::Clear)next.contents.insert(view);
     claim(surface);r::AppendClearPass(*plan,std::move(pass));return true;
   };
-  const auto produced_texture=[&](const std::shared_ptr<const NativeTextureResource>& resource) {
-    auto existing=next.textures.find(resource->generation);
+  // Ordinary produced textures keep their allocation until the batch changes a
+  // resource registration. The plan already retains each successful lookup.
+  // Packed aliases still need to check their parent's current storage and data.
+  std::array<const NativeTextureResource*,256> prepared_textures{};
+  const auto produced_texture=[&](NativeResourceView<NativeTextureResource> resource) {
     if(!resource->gpu_produced)return reject("Metal produced texture has no GPU resource contract");
-    VkFormat format=ConvertTextureFormat(resource->info.format);
-    // Metal uses float32 depth storage. Packed-depth reconstruction retains the
-    // original encoding and explicitly quantizes to UNORM24 or float24, rather
-    // than treating the host storage bytes as guest depth/stencil bytes.
-    if(format==VK_FORMAT_D24_UNORM_S8_UINT)format=VK_FORMAT_D32_SFLOAT_S8_UINT;
-    const auto lowered=r::source::PixelFormat(format);
-    if(lowered==r::Format::Invalid||lowered>r::Format::Depth32FloatStencil8)
-      return reject("Metal produced texture requires a renderable native format");
+    auto& prepared=prepared_textures[resource->generation%prepared_textures.size()];
+    const bool ordinary=!resource->packed_depth_source;
+    if(ordinary&&prepared==resource.get())return true;
+    const auto retain_produced=[&](const std::shared_ptr<const r::Surface>& surface) {
+      retain(surface);
+      if(ordinary)prepared=resource.get();
+      return true;
+    };
+    const auto& textures=std::as_const(next.textures);
+    const auto existing=textures.find(resource->generation);
     uint64_t virtual_lifetime=0,packed_allocation=0;
     {
       const auto* registered=next.virtuals.Find(resource->handle);
@@ -569,39 +595,45 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     }
     const auto* reflection=FindNativeReflectionTexture(reflections,resource->handle,
                                                        resource->info.width+1,resource->info.height+1);
+    const NativeTextureImage* packed_source=nullptr;
     if(resource->packed_depth_source) {
-      const auto parent=next.textures.find(resource->packed_depth_source->generation);
-      if(parent==next.textures.end())return reject("Metal packed alias requires prepared source metadata");
+      const auto parent=textures.find(resource->packed_depth_source->generation);
+      if(parent==textures.end())return reject("Metal packed alias requires prepared source metadata");
       packed_allocation=parent->second.owner->key.id;
+      packed_source=parent->second.description.get();
     }
-    if(existing!=next.textures.end()&&existing->second.virtual_lifetime==virtual_lifetime&&
+    if(existing!=textures.end()&&existing->second.virtual_lifetime==virtual_lifetime&&
        existing->second.packed_allocation==packed_allocation&&existing->second.description->is_reflection==bool(reflection)&&
        (!reflection||SameNativeReflectionRegistration(existing->second.description->reflection,*reflection))) {
       // Immutable resource identity plus registration identity avoids rebuilding
       // CPU descriptions on every draw that samples the same produced texture.
-      retain(existing->second.owner);return true;
+      return retain_produced(existing->second.owner);
     }
+    VkFormat format=ConvertTextureFormat(resource->info.format);
+    // Metal uses float32 depth storage. Packed-depth reconstruction retains the
+    // original encoding and explicitly quantizes to UNORM24 or float24, rather
+    // than treating the host storage bytes as guest depth/stencil bytes.
+    if(format==VK_FORMAT_D24_UNORM_S8_UINT)format=VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const auto lowered=r::source::PixelFormat(format);
+    if(lowered==r::Format::Invalid||lowered>r::Format::Depth32FloatStencil8)
+      return reject("Metal produced texture requires a renderable native format");
     PreparedNativeTextureDescription description;
     NativeTextureCapabilities tcaps{caps.max_image_dimension_2d,true,true,
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT|
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|
         VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT};
-    const NativeTextureImage* packed_source=nullptr;
-    if(resource->packed_depth_source) {
-      const auto parent=next.textures.find(resource->packed_depth_source->generation);
-      if(parent==next.textures.end())return reject("Metal packed alias requires prepared source metadata");
-      packed_source=parent->second.description.get();
-    }
-    if(!PrepareNativeTextureDescription(NativeResourceView<NativeTextureResource>(resource),format,packed_source,tcaps,description,error,&reflections,&next.virtuals))return false;
+    if(!PrepareNativeTextureDescription(resource,format,packed_source,tcaps,description,error,&reflections,&next.virtuals))return false;
     const auto& metadata=*description.image;
-    if(existing!=next.textures.end()) {
+    if(existing!=textures.end()) {
       const auto& old=*existing->second.description;
       if(old.width==metadata.width&&old.height==metadata.height&&old.mip_levels==metadata.mip_levels&&
          old.view_type==metadata.view_type&&old.format==metadata.format&&old.is_reflection==metadata.is_reflection&&
          (!old.is_reflection||SameNativeReflectionRegistration(old.reflection,metadata.reflection))) {
-        existing->second.virtual_lifetime=virtual_lifetime;existing->second.packed_allocation=packed_allocation;
-        existing->second.description=std::shared_ptr<NativeTextureImage>(std::move(description.image));
-        existing->second.description->source.reset();retain(existing->second.owner);return true;
+        auto& record=next.textures.at(resource->generation);
+        record.virtual_lifetime=virtual_lifetime;record.packed_allocation=packed_allocation;
+        record.description=std::shared_ptr<NativeTextureImage>(std::move(description.image));
+        record.description->source.reset();record.sampled_view.reset();
+        return retain_produced(record.owner);
       }
       // A virtual/reflection registration can change physical storage without
       // changing the guest resource generation. Retire its old content journal.
@@ -640,24 +672,27 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
         r::AppendClearPass(*plan,std::move(pass));
       }
     auto cpu=std::shared_ptr<NativeTextureImage>(std::move(description.image));cpu->source.reset();
-    auto& record=next.textures[resource->generation];record={resource,surface,std::move(cpu)};
+    auto& record=next.textures[resource->generation];record={resource.Share(),surface,std::move(cpu)};
     record.content_serial=++next_native_metal_content_serial_;
-    record.virtual_lifetime=virtual_lifetime;record.packed_allocation=packed_allocation;return true;
+    record.virtual_lifetime=virtual_lifetime;record.packed_allocation=packed_allocation;
+    if(ordinary)prepared=resource.get(); // New storage was retained before its initial clears.
+    return true;
   };
-  const auto produced_fetch=[&](const std::shared_ptr<const NativeTextureResource>& resource) {
+  const auto produced_fetch=[&](NativeResourceView<NativeTextureResource> resource) {
     if(!resource->packed_depth_source)return produced_texture(resource);
     const auto& parent=resource->packed_depth_source;
     if(parent->packed_depth_source||!produced_texture(parent))
       return reject("Metal packed alias source must be original resolved depth/stencil storage");
     if(!produced_texture(resource))return false;
-    auto& input=next.textures.at(parent->generation);auto& destination=next.textures.at(resource->generation);
-    const auto& source_storage=*input.owner;const auto& storage=*destination.owner;
+    const auto& input=next.textures.Read(parent->generation);
+    const auto& cached=next.textures.Read(resource->generation);
+    const auto& source_storage=*input.owner;const auto& storage=*cached.owner;
     if(source_storage.format!=r::Format::Depth32FloatStencil8||source_storage.kind!=r::ImageKind::Texture2D||
        source_storage.levels!=1||source_storage.samples!=1||storage.levels!=1||storage.kind!=r::ImageKind::Texture2D||
        storage.format!=r::Format::RGBA8Unorm||storage.width!=source_storage.width||storage.height!=source_storage.height||
        (parent->info.format!=xenos::TextureFormat::k_24_8&&parent->info.format!=xenos::TextureFormat::k_24_8_FLOAT))
       return reject("Metal packed alias encoding or storage shape unsupported");
-    if(destination.packed_source_serial==input.content_serial)return true;
+    if(cached.packed_source_serial==input.content_serial)return true;
     NativeResolveConversionConstants constants;constants.mode=parent->info.format==xenos::TextureFormat::k_24_8_FLOAT;
     constants.flags=resource->fetch.swizzle;
     auto bytes=std::make_shared<r::Bytes>();bytes->generation=++next_native_metal_allocation_;
@@ -671,6 +706,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     r::Attachment attachment;attachment.view={storage.key,0,0,r::Aspect::Color};
     attachment.load=r::Load::Load;attachment.store=r::Store::Store;
     r::Pass pass;pass.colors[0]=attachment;pass.commands.push_back(std::move(draw));r::AppendPass(*plan,std::move(pass));
+    auto& destination=next.textures.at(resource->generation);
     destination.packed_source_serial=input.content_serial;destination.content_serial=++next_native_metal_content_serial_;
     return true;
   };
@@ -709,8 +745,8 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   auto& postfx=next.continuity.postfx;
   const auto host_fetch=[&](const NativeCommand& command,uint32_t slot,r::HostFetch& fetch) {
     const auto& resource=command.textures[slot];
-    if(resource&&resource->gpu_produced&&!produced_fetch(NativeResourceView<NativeTextureResource>(resource).Share()))return false;
-    if(!PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>(resource),command.texture_fetches[slot],next,fetch,error))return false;
+    if(resource&&resource->gpu_produced&&!produced_fetch(resource))return false;
+    if(!PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>(resource),command.texture_fetches[slot],next,caps,fetch,error))return false;
     if(fetch.produced) {
       if(fetch.produced->kind!=r::ImageKind::Texture2D)return reject("Metal host effect requires a 2D input");
       fetch.produced->level=fetch.produced->slice=0;fetch.produced->levels=fetch.produced->slices=1;
@@ -767,13 +803,17 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     if(command.type==CommandType::kRegisterVirtualResource) {
       if(!command.virtual_registration)return reject("Metal virtual registration lacks its captured identity");
       const auto& record=*command.virtual_registration;
-      if(next.virtuals.ApplyCapturedRecord(record))next.Release(record.resource);
+      if(next.virtuals.ApplyCapturedRecord(record)) {
+        prepared_textures.fill(nullptr);
+        next.Release(record.resource);
+      }
       return true;
     }
     if(command.type==CommandType::kReleaseResource) {
       ReleaseResourceCommand release{};std::memcpy(&release,command.bytes.data(),sizeof(release));
       EraseNativeReflectionRegistration(reflections,release.resource);
       next.virtuals.Erase(release.resource);next.Release(release.resource);
+      prepared_textures.fill(nullptr);
       return true;
     }
     if(command.type==CommandType::kDrawPrimitive || command.type==CommandType::kDrawPrimitiveUp ||
@@ -847,15 +887,17 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
       }
       const uint32_t fetch_mask=command.pipeline_state->vertex_shader_resource->used_texture_mask|
           (command.pipeline_state->pixel_shader_resource?command.pipeline_state->pixel_shader_resource->used_texture_mask:0);
-      for(uint32_t slot=0;slot<kTextureStageCount;++slot)if((fetch_mask&(1u<<slot))&&
-          command.textures[slot]&&command.textures[slot]->gpu_produced) {
-        if(!produced_fetch(NativeResourceView<NativeTextureResource>(command.textures[slot]).Share()))return false;
+      static_assert(kTextureStageCount < 32);
+      for(uint32_t slots=fetch_mask&((1u<<kTextureStageCount)-1);slots;slots&=slots-1) {
+        const uint32_t slot=std::countr_zero(slots);
+        if(command.textures[slot]&&command.textures[slot]->gpu_produced&&
+            !produced_fetch(command.textures[slot]))return false;
       }
-      r::FrameDraw draw;if(!PrepareNativeMetalDraw(command,target,next,draw,error))return false;
+      r::FrameDraw draw;if(!PrepareNativeMetalDraw(command,target,next,caps,draw,error))return false;
       if(draw.capture) {
         for(uint32_t i=0;i<kRenderTargetCount;++i)if(pass.colors[i]) {
           const auto& attachment=*pass.colors[i];
-          const auto surface=next.surfaces.at(attachment.view.surface.id).owner;
+          const auto surface=next.surfaces.Read(attachment.view.surface.id).owner;
           if(attachment.load==r::Load::Clear)next.contents.insert(attachment.view);
           if(attachment.load==r::Load::Clear||NativeColorWriteMaskForTarget(target.color_write_mask,i))claim(surface);
         }
@@ -869,7 +911,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
           next.contents.insert(attachment->view);
         if(pass.depth&&(writes_depth||writes_stencil||pass.depth->load==r::Load::Clear||
                         (pass.stencil&&pass.stencil->load==r::Load::Clear)))
-          claim(next.surfaces.at(pass.depth->view.surface.id).owner);
+          claim(next.surfaces.Read(pass.depth->view.surface.id).owner);
         r::AppendPass(*plan,std::move(pass)).commands.emplace_back(std::move(draw));
       }
       return true;
@@ -878,9 +920,9 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
       if(command.bytes.size()!=sizeof(DepthSurfaceHandoffCommand)||!command.depth_handoff_source)
         return reject("Metal depth handoff command or resolved source missing");
       DepthSurfaceHandoffCommand handoff;std::memcpy(&handoff,command.bytes.data(),sizeof(handoff));
-      const auto resource=NativeResourceView<NativeTextureResource>(command.depth_handoff_source).Share();
+      const NativeResourceView<NativeTextureResource> resource(command.depth_handoff_source);
       if(!produced_texture(resource))return false;
-      const auto& input=next.textures.at(resource->generation);
+      const auto& input=next.textures.Read(resource->generation);
       if(!input.depth_resolved)return reject("Metal depth handoff source has no successful depth resolve");
       auto destination=surface_for(handoff.destination,true);if(!destination)return false;
       if(next.surfaces.at(destination->key.id).is_reflection||input.owner->format!=r::Format::Depth32FloatStencil8||destination->format!=input.owner->format||
@@ -939,7 +981,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
       if(!source_surface)return false;retain(source_surface);
       const auto& source_record=next.surfaces.Read(source_surface->key.id);
       const r::SurfaceView source_view{source_surface->key,0,0,depth?r::Aspect::Depth:r::Aspect::Color};
-      const auto resource=NativeResourceView<NativeTextureResource>(command.resolve_destination).Share();
+      const NativeResourceView<NativeTextureResource> resource(command.resolve_destination);
       if(resource->packed_depth_source)return reject("Metal resolve cannot overwrite a packed-depth view");
       if(!produced_texture(resource))return false;
       auto& destination=next.textures.at(resource->generation);
@@ -1111,7 +1153,7 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     if(target.format!=r::Format::BGRA8Unorm)return reject("Metal presentation requires the SDR drawable color contract");
     if(source->gpu_produced&&!produced_fetch(source))return false;
     r::HostFetch input;
-    if(!PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>(source),source->fetch,next,input,error))return false;
+    if(!PrepareNativeMetalFetch(NativeResourceView<NativeTextureResource>(source),source->fetch,next,caps,input,error))return false;
     uint32_t width=0,height=0,logical_width=0,logical_height=0;
     if(input.produced) {
       const auto& texture=next.textures.Read(source->generation);const auto& storage=*texture.owner;
@@ -1144,10 +1186,21 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
     // The Metal backend owns complete frame admission and returns its accepted
     // content journal. Per-draw source admission above still rejects malformed
     // title draws before they enter this plan; no frame-wide check is skipped.
-    if(!frame_backend_->Submit(plan,present.device!=0,error,&final))return false;
+    r::FrameQueueTiming queue_timing;
+    if(!frame_backend_->Submit(plan,present.device!=0,error,&final,light::current?&queue_timing:nullptr,
+                               &native_metal_frame_->index_ranges))return false;
+    if(light::current) {
+      auto& fields=light::current->sample.value;
+      fields[light::MetalPlanSequence]=queue_timing.sequence;
+      fields[light::MetalSlotWait]=queue_timing.slot_wait_ns;
+      fields[light::MetalDrawableWait]=queue_timing.drawable_wait_ns;
+      fields[light::MetalInFlight]=queue_timing.in_flight_limit;
+      fields[light::MetalCompletedPlan]=queue_timing.completed_sequence;
+      fields[light::MetalCompletedGpu]=queue_timing.completed_gpu_ns;
+      fields[light::MetalCompletedBuffers]=queue_timing.completed_buffers;
+    }
     submit_done=tick();
-    std::erase_if(next.contents,[&](const auto& view){return retained.contains(view.surface);});
-    next.contents.insert(final.begin(),final.end());
+    r::ReplaceDeclaredSurfaceContents(next.contents,final,plan->surfaces);
   }
   std::set<r::SurfaceKey> live;
   for(const auto& [id,record]:next.surfaces)live.insert(record.owner->key);
@@ -1168,6 +1221,8 @@ bool Gta4NativeGraphicsSystem::PublishNativeMetalFrame(
   next.pipelines=std::move(native_metal_frame_->pipelines);
   next.vertex_conversions=std::move(native_metal_frame_->vertex_conversions);
   next.samplers=std::move(native_metal_frame_->samplers);
+  next.sampler_memo=std::move(native_metal_frame_->sampler_memo);
+  next.image_memo=std::move(native_metal_frame_->image_memo);
   next.pipeline_hits=native_metal_frame_->pipeline_hits;next.pipeline_misses=native_metal_frame_->pipeline_misses;
   next.projected_constants=std::move(native_metal_frame_->projected_constants);
   next.resource_admission=std::move(native_metal_frame_->resource_admission);

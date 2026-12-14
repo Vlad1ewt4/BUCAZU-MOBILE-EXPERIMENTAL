@@ -1,6 +1,7 @@
 // Offline translation of the comparison renderer's exact host utility
 // programs. These shaders do not use the guest draw/constant-bank ABI.
 #include "spirv_msl.hpp"
+#include "theft4_rect_clear_shader.h"
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
@@ -122,6 +123,14 @@ int main(int argc,char** argv) {
     auto entry=Export(p.name,p.code,root);manifest<<p.name<<'\t'<<entry["stage"].get<std::string>()<<'\n';
     report["programs"].push_back(std::move(entry));
   }catch(const std::exception& error){report["rejected"].push_back({{"name",p.name},{"error",error.what()}});}
+  // Rectangular clears use a direct Metal ABI owned by Renderer, separate from
+  // the translated host shader catalog. compile_shaders.py builds both.
+  namespace metal=theft4::metal;
+  std::ofstream clear(root/(std::string(metal::kRectClearLibraryName)+".metal"));
+  clear<<metal::RectClearLibrarySource();
+  clear.close();
+  if(!clear)report["rejected"].push_back({{"name",metal::kRectClearLibraryName},
+    {"error","Could not save Metal rectangular clear shader"}});
   std::ofstream(root/"HOST_SHADER_MANIFEST.json")<<report.dump(2)<<'\n';
   std::cout<<"Host Metal shaders accepted="<<report["programs"].size()<<" rejected="<<report["rejected"].size()<<'\n';
   return report["rejected"].empty() ? 0 : 1;

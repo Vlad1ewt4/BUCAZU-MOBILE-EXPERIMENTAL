@@ -75,9 +75,7 @@ struct FrameAdapter::Impl {
       draws(r,reuse?budget-FrameUploadPool::Budget(budget):budget),uploads(r,FrameUploadPool::Budget(budget)),
       reuse_frame_uploads(reuse),host(r),maximum_resolve_specializations(std::min(maximum,size_t(128))){}
   void Forget(render::SurfaceKey key) {
-    auto first=contents.lower_bound(render::SurfaceView{key});
-    auto last=first;while(last!=contents.end()&&last->surface==key)++last;
-    contents.erase(first,last);
+    render::EraseSurfaceContents(contents,key);
   }
   bool Ensure(const std::shared_ptr<const render::Surface>& s,id<MTLTexture> external,std::string& error) {
     if(external && (external.device!=renderer.Device()||external.textureType!=MTLTextureType2D||external.sampleCount!=1||
@@ -130,10 +128,16 @@ struct FrameAdapter::Impl {
     if(it==surfaces.end()||it->second.owner.expired()) {
       error="Missing mutable Metal surface owner";return nil;
     }
-    auto& entry=it->second;
+    return AttachmentView(it->second,view,error);
+  }
+  id<MTLTexture> AttachmentView(Entry& entry,const render::SurfaceView& view,std::string& error) {
     if(entry.external)return entry.texture;
-    if(auto found=entry.views.find(view);found!=entry.views.end())return found->second;
     if(entry.descriptor.samples>1)return entry.texture;
+    // A complete single-level 2D attachment already has the exact format,
+    // dimensions and layer selection of its would-be view.
+    if(entry.descriptor.kind==render::ImageKind::Texture2D&&entry.descriptor.levels==1&&
+       view.level==0&&view.slice==0)return entry.texture;
+    if(auto found=entry.views.find(view);found!=entry.views.end())return found->second;
     // Select the exact mip and layer for both attachment and sampled aliases.
     // The resulting 2D view exposes the correct dimensions to draw admission.
     auto texture=[entry.texture newTextureViewWithPixelFormat:entry.texture.pixelFormat
@@ -183,14 +187,26 @@ struct FrameAdapter::Impl {
   }
   id<MTLTexture> SampledView(const render::SampledSurfaceView& view,std::string& error) {
     auto it=surfaces.find(view.surface);
-    if(it==surfaces.end()||it->second.owner.expired()||it->second.external) {
+    if(it==surfaces.end()||it->second.owner.expired()) {
       error="Missing retained sampleable Metal allocation";return nil;
     }
-    auto& entry=it->second;
-    if(auto found=entry.sampled_ranges.find(view);found!=entry.sampled_ranges.end())return found->second;
-    auto format=PlanAdapter::PixelFormat(view.format==render::Format::Invalid ? entry.descriptor.format : view.format);
-    if(view.aspect==render::Aspect::Stencil&&format==MTLPixelFormatDepth32Float_Stencil8)format=MTLPixelFormatX32_Stencil8;
+    return SampledView(it->second,view,error);
+  }
+  id<MTLTexture> SampledView(Entry& entry,const render::SampledSurfaceView& view,std::string& error) {
+    if(entry.external) {error="Missing retained sampleable Metal allocation";return nil;}
+    const auto requested_format=view.format==render::Format::Invalid ? entry.descriptor.format : view.format;
     const std::array identity{render::Swizzle::Red,render::Swizzle::Green,render::Swizzle::Blue,render::Swizzle::Alpha};
+    if(view.aspect!=render::Aspect::Stencil&&requested_format==entry.descriptor.format&&view.swizzle==identity) {
+      // Full reflection cubes and shadow arrays can bind their native storage.
+      // A single face/mip shares the exact 2D attachment view used to draw it.
+      if(view.kind==entry.descriptor.kind&&view.level==0&&view.levels==entry.descriptor.levels&&
+         view.slice==0&&view.slices==render::SurfaceSlices(entry.descriptor))return entry.texture;
+      if(view.kind==render::ImageKind::Texture2D&&view.levels==1&&view.slices==1&&entry.descriptor.samples==1)
+        return AttachmentView(entry,{view.surface,view.level,view.slice,view.aspect},error);
+    }
+    if(auto found=entry.sampled_ranges.find(view);found!=entry.sampled_ranges.end())return found->second;
+    auto format=PlanAdapter::PixelFormat(requested_format);
+    if(view.aspect==render::Aspect::Stencil&&format==MTLPixelFormatDepth32Float_Stencil8)format=MTLPixelFormatX32_Stencil8;
     // Host resolve shaders sample a multisample allocation directly. Preserve
     // its texture type when constructing a ranged or swizzled sampling view.
     const auto texture_type=entry.descriptor.samples>1 ? MTLTextureType2DMultisample : Type(view.kind);
@@ -265,7 +281,9 @@ struct FrameAdapter::Impl {
       if(stream&&std::rename(temporary.c_str(),path.c_str())==0)host_cache_dirty=false;
     }catch(...){} // Persistence never determines whether a valid frame renders.
   }
-  bool PrepareHost(const render::HostDraw& source,MTLRenderPassDescriptor* pass,Draw& draw,std::string& error) {
+  template<class Sample>
+  bool PrepareHost(const render::HostDraw& source,MTLRenderPassDescriptor* pass,Draw& draw,
+                   std::string& error,const Sample& sample) {
     const auto& info=render::kHostPrograms[size_t(source.program)];
     std::array<uint32_t,8> specialization{};bool specialize=false;
     const auto* metadata=host.Metadata(info.name);
@@ -296,7 +314,7 @@ struct FrameAdapter::Impl {
     std::array<HostInput,16> inputs{};size_t input_count=0;
     for(size_t slot=0;slot<source.fetches.size();++slot)if(info.textures&(1u<<slot)) {
       const auto& input=source.fetches[slot];
-      auto texture=input.produced ? SampledView(*input.produced,error) : draws.ImageFor(input.image,error);
+      auto texture=input.produced ? sample(*input.produced) : draws.ImageFor(input.image,error);
       if(!texture)return false;
       auto sampler=draws.SamplerFor(*input.sampler,error);if(!sampler)return false;
       inputs[input_count++]={uint32_t(slot),texture,sampler};
@@ -312,13 +330,17 @@ FrameAdapter::~FrameAdapter()=default;
 void FrameAdapter::ConfigurePipelineCache(const std::string& directory) {
   impl_->pipeline_cache_directory=directory;
   impl_->draws.ConfigurePipelineCache(directory);
-  impl_->renderer.ConfigurePipelineArchive(directory+"/pipelines.metalarc");
 }
 void FrameAdapter::FlushPipelineCache() {
   impl_->draws.FlushPipelineCache();impl_->SaveHostPipelines();impl_->renderer.FlushPipelineArchive();
 }
 bool FrameAdapter::Open(const std::string& libraries,std::string& error){
-  if(!impl_->draws.Open(libraries,error)||!impl_->host.Open(libraries+"/Host",error))return false;
+  const auto host_directory=libraries+"/Host";
+  // Restore recorded clear pipelines using the packaged shader on warm starts.
+  impl_->renderer.ConfigureRectClearLibrary(host_directory);
+  if(!impl_->pipeline_cache_directory.empty())
+    impl_->renderer.ConfigurePipelineArchive(impl_->pipeline_cache_directory+"/pipelines.metalarc");
+  if(!impl_->draws.Open(libraries,error)||!impl_->host.Open(host_directory,error))return false;
   impl_->host_pipelines.clear();impl_->resolve_specializations.clear();
   impl_->stats.host_specializations=impl_->stats.host_specialization_fallbacks=0;
   impl_->RestoreHostPipelines();return true;
@@ -331,8 +353,14 @@ Receipt FrameAdapter::SubmitAndPresent(const std::shared_ptr<const render::Frame
   if(!drawable||!target.id||!target.generation){error="Missing ordered Metal presentation target";return {};}
   return SubmitFrame(plan,target,drawable,error,published,profile_gpu);
 }
+Receipt FrameAdapter::SubmitDeferred(const std::shared_ptr<const render::FramePlan>& plan,
+    render::SurfaceKey target,const AdmissionGate& gate,std::string& error,
+    render::SurfaceContents* published,bool profile_gpu) {
+  if(!gate.acquire||bool(target.id)!=bool(target.generation)){error="Invalid deferred Metal admission";return {};}
+  return SubmitFrame(plan,target,nil,error,published,profile_gpu,&gate);
+}
 template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shared_ptr<const render::FramePlan>& plan,
-                                 render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu) {
+                                 render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate) {
   using Clock=std::chrono::steady_clock;
   const auto clock_now=[] {if constexpr(Diagnostics)return Clock::now();else return Clock::time_point{};};
   const auto begin=clock_now();
@@ -345,7 +373,7 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     before_bindings_fresh=impl_->draws.binding_storage_.Misses();
   }
   if(!plan){error="Missing ordered Metal frame plan";return {};}
-  if(drawable) {
+  if(drawable||(gate&&target.id)) {
     if(!plan->output||*plan->output!=render::SurfaceView{target,0,0,render::Aspect::Color}) {
       error="Drawable must be the declared ordered frame output";return {};
     }
@@ -368,9 +396,10 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
       }
       for(const auto& command:pass.commands) {
         if(const auto* draw=std::get_if<render::FrameDraw>(&command))
-          for(const auto& v:draw->produced)if(v&&v->surface==target) {
-            error="Framebuffer-only drawable cannot be sampled";return {};
-          }
+          for(auto bits=draw->produced.Mask();bits;bits&=bits-1)
+            if(draw->produced[std::countr_zero(bits)]->surface==target) {
+              error="Framebuffer-only drawable cannot be sampled";return {};
+            }
         if(const auto* host=render::GetHostDraw(command))
           for(const auto& input:host->fetches)if(input.produced&&input.produced->surface==target) {
             error="Framebuffer-only drawable cannot be sampled by a host utility";return {};
@@ -379,22 +408,63 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     }
   }
   profile_gpu=profile_gpu&&Diagnostics;
-  RetireResources(true);
-  impl_->draws.BeginFrameUploadBatch(impl_->reuse_frame_uploads?impl_->uploads.Acquire():nullptr);
+  if(!gate)RetireResources(true);
   render::SurfaceContents final;
   theft4::StorageCleanup admission_ranges{[&]{impl_->admission.Clear();}};
-  theft4::StorageCleanup upload_views{[&]{impl_->draws.EndUploadBatch();}};
-  if(!render::ValidateFrame(*plan,impl_->contents,final,error,&impl_->draws.IndexRanges(),impl_->admission))return {};
+  // Lowering already scanned immutable index views on this same worker.
+  // Keep full validation, including cold/missing ranges and re-admission.
+  auto* indices=gate&&gate->indices?gate->indices:&impl_->draws.IndexRanges();
+  const auto validate=[&] {
+    return render::ValidateFrame(*plan,impl_->contents,final,error,indices,impl_->admission);
+  };
+  if(!validate())return {};
   const auto& draw_ranges=impl_->admission.draw_ranges;
   const auto& surface_index=impl_->admission.surfaces;
   render::AnalyzeFrameAttachments(*plan,impl_->attachments,&surface_index);
   const auto& dead_stores=impl_->attachments.dead_stores;
   const auto& redundant_loads=impl_->attachments.redundant_loads;
+  const auto& dead_color_copies=impl_->attachments.dead_color_copies;
   uint64_t avoided_stores=0,avoided_loads=0,native_copies=0,render_passes=0,image_copies=0,avoided_clear_passes=0;
+  uint64_t avoided_color_copies=0,avoided_color_resolves=0;
+  uint64_t avoided_draw_passes=0,avoided_draws=0,avoided_depth_copies=0,avoided_resolves=0;
+  const auto& actions=impl_->attachments.actions;
   size_t draw_range_index=0;
   const auto validated=clock_now();
+  auto gpu_admitted=validated;
+  if(gate) {
+    // CPU analysis overlaps the preceding GPU submission. Do not borrow
+    // upload pages, resolve resources or encode until the FIFO gate passes.
+    id<CAMetalDrawable> __strong acquired=nil;
+    if(!gate->acquire(acquired,error))return {};
+    drawable=acquired;
+    gpu_admitted=clock_now();
+    if(bool(drawable)!=bool(target.id)){error="Deferred drawable does not match frame";return {};}
+    bool invalidated=false;
+    RetireAfterAdmission(true,&invalidated);
+    // A completed submission may have owned the last reference to a previous
+    // instance of a declared key. Never carry defined contents into its replacement.
+    if(invalidated&&!validate())return {};
+  }
+  impl_->draws.BeginFrameUploadBatch(impl_->reuse_frame_uploads?impl_->uploads.Acquire():nullptr);
+  theft4::StorageCleanup upload_views{[&]{impl_->draws.EndUploadBatch();}};
   for(const auto& surface:plan->surfaces)
     if(!impl_->Ensure(surface,drawable&&surface->key==target ? drawable.texture : nil,error))return {};
+  // Mutable allocations are stable for the rest of this submission. Remember
+  // their exact sampled views so repeated draws avoid tree lookups and view
+  // reconstruction checks. Keep no entries across drawable or owner changes.
+  struct SampledBinding {
+    render::SampledSurfaceView view;
+    id<MTLTexture> texture=nil;
+  };
+  std::array<SampledBinding,128> sampled_bindings;
+  const auto sample_for_draw=[&](const render::SampledSurfaceView& view) -> id<MTLTexture> {
+    const auto key=view.surface.id+31u*view.level+17u*view.slice+uint32_t(view.aspect);
+    auto& cached=sampled_bindings[key%sampled_bindings.size()];
+    if(cached.texture&&cached.view==view)return cached.texture;
+    auto texture=impl_->SampledView(view,error);
+    if(texture){cached.view=view;cached.texture=texture;}
+    return texture;
+  };
   // Admission validates the entire immutable plan before encoding. Metal does
   // not execute this command buffer until the final commit, so realization can
   // stream directly into it without a second, owning copy of every draw. Any
@@ -405,10 +475,11 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   if(profile_gpu) {
     std::vector<size_t> mapping;size_t index=0,profile_index=0;
     for(const auto& command:plan->commands) {
+      const auto& action=actions[index];
       const auto dead=dead_stores[index++];
       const auto* pass=std::get_if<render::Pass>(&command);if(!pass)continue;
       const auto profile=profile_index++;
-      if(render::DeadClearPass(*pass,dead))continue;
+      if(action.skip_draw_pass||render::DeadClearPass(*pass,dead)||render::DeadColorResolvePass(*pass,dead))continue;
       const auto copy=render::IdentityResolveCopy(*plan,*pass,&surface_index);
       if(copy&&(!drawable||copy->destination.surface!=target))continue;
       mapping.push_back(profile);
@@ -429,8 +500,18 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   };
   size_t command_index=0;
   for(const auto& command:plan->commands) {
-    const auto dead=dead_stores[command_index];const auto dead_load=redundant_loads[command_index++];
+    const auto index=command_index++;
+    const auto& action=actions[index];
+    const auto dead=dead_stores[index];const auto dead_load=redundant_loads[index];
     if(const auto* copy=std::get_if<render::ImageCopy>(&command)) {
+      if(action.skip_depth_copy) {
+        if constexpr(Diagnostics)++avoided_depth_copies;
+        continue;
+      }
+      if(dead_color_copies[index]) {
+        if constexpr(Diagnostics)++avoided_color_copies;
+        continue;
+      }
       auto source=impl_->View(copy->source,error),destination=impl_->View(copy->destination,error);
       if(!source||!destination)return {};
       if constexpr(Diagnostics)++image_copies;
@@ -441,6 +522,23 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
       continue;
     }
     const auto& pass=std::get<render::Pass>(command);
+    if(action.skip_draw_pass) {
+      // Validation and encoding must advance the same ordered draw cursor,
+      // including title draws inside an eliminated multi-target pass.
+      for(const auto& c:pass.commands)if(const auto* item=std::get_if<render::FrameDraw>(&c)) {
+        if(draw_range_index>=draw_ranges.size()||draw_ranges[draw_range_index].capture!=item->capture.get()) {
+          error="Dead pass draw order changed after admission";return {};
+        }
+        ++draw_range_index;
+        if constexpr(Diagnostics)++avoided_draws;
+      }
+      if constexpr(Diagnostics){++avoided_draw_passes;avoided_stores+=std::popcount(dead);}
+      continue;
+    }
+    if(render::DeadColorResolvePass(pass,dead)) {
+      if constexpr(Diagnostics){++avoided_color_resolves;++avoided_stores;}
+      continue;
+    }
     if(render::DeadClearPass(pass,dead)) {
       if constexpr(Diagnostics){++avoided_clear_passes;avoided_stores+=std::popcount(dead);}
       continue;
@@ -457,6 +555,26 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     for(size_t slot=0;slot<4;++slot)if(dead&(1u<<slot)){descriptor.colorAttachments[slot].storeAction=MTLStoreActionDontCare;if constexpr(Diagnostics)++avoided_stores;}
     if(dead&16u){descriptor.depthAttachment.storeAction=MTLStoreActionDontCare;if constexpr(Diagnostics)++avoided_stores;}
     if(dead&32u){descriptor.stencilAttachment.storeAction=MTLStoreActionDontCare;if constexpr(Diagnostics)++avoided_stores;}
+    for(auto bits=action.resolve_only_colors;bits;bits&=bits-1) {
+      descriptor.colorAttachments[std::countr_zero(bits)].storeAction=MTLStoreActionMultisampleResolve;
+      if constexpr(Diagnostics)++avoided_stores;
+    }
+    if(action.omit_resolve) {
+      const auto store_only=[](MTLRenderPassAttachmentDescriptor* d) {
+        d.storeAction=MTLStoreActionStore;d.resolveTexture=nil;
+      };
+      for(auto bits=uint8_t(action.omit_resolve&15);bits;bits&=bits-1)
+        store_only(descriptor.colorAttachments[std::countr_zero(bits)]);
+      if(action.omit_resolve&16) {
+        store_only(descriptor.depthAttachment);store_only(descriptor.stencilAttachment);
+      }
+      if constexpr(Diagnostics)avoided_resolves+=std::popcount(action.omit_resolve);
+    }
+    if(impl_->attachments.resolve_only_depth_stencil[index]) {
+      descriptor.depthAttachment.storeAction=MTLStoreActionMultisampleResolve;
+      descriptor.stencilAttachment.storeAction=MTLStoreActionMultisampleResolve;
+      if constexpr(Diagnostics)avoided_stores+=2;
+    }
     if(dead_load&1u){descriptor.colorAttachments[0].loadAction=MTLLoadActionDontCare;if constexpr(Diagnostics)++avoided_loads;}
     if(!frame.BeginOwnedPass(descriptor,error))return {};
     if constexpr(Diagnostics)++render_passes;
@@ -469,7 +587,7 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
       }
       Draw draw;theft4::StorageCleanup draw_cleanup{[&]{impl_->draws.RecycleDrawStorage(draw);}};
       if(const auto* host=render::GetHostDraw(command)) {
-        if(!impl_->PrepareHost(*host,descriptor,draw,error)) {failed_preparation(0,uint64_t(host->program));continue;}
+        if(!impl_->PrepareHost(*host,descriptor,draw,error,sample_for_draw)) {failed_preparation(0,uint64_t(host->program));continue;}
       } else {
         const auto& item=std::get<render::FrameDraw>(command);
         if(draw_range_index>=draw_ranges.size()||draw_ranges[draw_range_index].capture!=item.capture.get()) {
@@ -479,13 +597,16 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
         if(!impl_->draws.PrepareValidated(*item.capture,admitted.maximum_vertex,admitted.index_has_restart,draw,error,true)) {
           failed_preparation(item.capture->draw.pipeline.vertex.hash,item.capture->draw.pipeline.fragment.hash);continue;
         }
-        if(item.produced.HasViews()) {
-          std::array<id<MTLTexture>,26> produced{};
+        if(const auto mask=item.produced.Mask()) {
           bool valid=true;
-          for(size_t slot=0;slot<produced.size();++slot)if(item.produced[slot]) {
-            produced[slot]=impl_->SampledView(*item.produced[slot],error);if(!produced[slot]){valid=false;break;}
+          for(auto bits=mask;bits;bits&=bits-1) {
+            const auto slot=std::countr_zero(bits);
+            auto texture=sample_for_draw(*item.produced[slot]);
+            if(!texture||!impl_->draws.PatchPreparedTexture(slot,texture,draw,error)) {
+              valid=false;break;
+            }
           }
-          if(!valid||!impl_->draws.BindProduced(*item.capture,produced,draw,error)) {
+          if(!valid) {
             failed_preparation(item.capture->draw.pipeline.vertex.hash,item.capture->draw.pipeline.fragment.hash);continue;
           }
         }
@@ -494,24 +615,28 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
     }
     if(!frame.EndPass(error))return {};
   }
+  if(draw_range_index!=draw_ranges.size()){error="Unconsumed ordered draw ranges";return {};}
   if(preparation_errors) {
     error=first_preparation_error+" ("+std::to_string(preparation_errors)+" draw preparations failed; frame not submitted)";
     return {};
   }
   if(drawable&&!frame.Present(drawable,error))return {};
   auto receipt=frame.Submit(error);if(!receipt)return {};
-  for(const auto& surface:plan->surfaces)impl_->Forget(surface->key);
-  impl_->contents.insert(final.begin(),final.end());
+  render::ReplaceDeclaredSurfaceContents(impl_->contents,final,plan->surfaces);
   if constexpr(Diagnostics) {
   const auto ended=clock_now();const auto after_resources=ImmutableStats();
   const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
-  FrameTiming timing;timing.validation_ms=ms(begin,validated);timing.preparation_ms=ms(validated,prepared_at);
+  FrameTiming timing;timing.validation_ms=ms(begin,validated);timing.preparation_ms=ms(gpu_admitted,prepared_at);
   timing.encoding_ms=ms(prepared_at,ended);timing.commands=plan->commands.size();timing.encoder=frame.Stats();timing.draws=timing.encoder.draws;
   timing.render_passes=render_passes;timing.image_copies=image_copies;
   timing.pipelines_created=PipelineCount()-before_pipelines;
   timing.buffers_created=after_resources.buffer_creates-before_resources.buffer_creates;
   timing.textures_created=after_resources.texture_creates-before_resources.texture_creates;
   timing.avoided_attachment_stores=avoided_stores;timing.avoided_attachment_loads=avoided_loads;timing.native_identity_copies=native_copies;timing.avoided_clear_passes=avoided_clear_passes;
+  timing.avoided_color_copies=avoided_color_copies;
+  timing.avoided_color_resolves=avoided_color_resolves;
+  timing.avoided_draw_passes=avoided_draw_passes;timing.avoided_draws=avoided_draws;
+  timing.avoided_depth_copies=avoided_depth_copies;timing.avoided_resolves=avoided_resolves;
   timing.binding_storage_reuses=impl_->draws.binding_storage_.Hits()-before_bindings_reused;
   timing.binding_storage_fresh=impl_->draws.binding_storage_.Misses()-before_bindings_fresh;
   const auto compiled=impl_->renderer.CompilationStats();
@@ -523,9 +648,9 @@ template<bool Diagnostics> Receipt FrameAdapter::SubmitFrameImpl(const std::shar
   return receipt;
 }
 Receipt FrameAdapter::SubmitFrame(const std::shared_ptr<const render::FramePlan>& plan,
-    render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu) {
-  return impl_->diagnostics ? SubmitFrameImpl<true>(plan,target,drawable,error,published,profile_gpu)
-                            : SubmitFrameImpl<false>(plan,target,drawable,error,published,profile_gpu);
+    render::SurfaceKey target,id<CAMetalDrawable> drawable,std::string& error,render::SurfaceContents* published,bool profile_gpu,const AdmissionGate* gate) {
+  return impl_->diagnostics ? SubmitFrameImpl<true>(plan,target,drawable,error,published,profile_gpu,gate)
+                            : SubmitFrameImpl<false>(plan,target,drawable,error,published,profile_gpu,gate);
 }
 id<MTLTexture> FrameAdapter::Output(const render::FramePlan& plan,std::string& error) {
   if(!plan.output||!impl_->contents.contains(*plan.output)) {
@@ -550,12 +675,16 @@ id<MTLTexture> FrameAdapter::SampledTexture(const render::FramePlan& plan,
      it->second.descriptor!=**declaration) {
     error="Sampled Metal allocation declaration changed identity";return nil;
   }
-  auto texture=impl_->SampledView(view,error);if(texture)error.clear();return texture;
+  auto texture=impl_->SampledView(it->second,view,error);if(texture)error.clear();return texture;
 }
 size_t FrameAdapter::RetireResources(bool bounded) {
+  return RetireAfterAdmission(bounded,nullptr);
+}
+size_t FrameAdapter::RetireAfterAdmission(bool bounded,bool* invalidated) {
   size_t retired=impl_->draws.RetireResources(bounded);
   for(auto it=impl_->surfaces.begin();it!=impl_->surfaces.end();) {
     if(it->second.owner.expired()) {
+      if(invalidated&&impl_->admission.surfaces.Find(it->first))*invalidated=true;
       impl_->Forget(it->first);if(!it->second.external)impl_->stats.allocated_bytes-=SurfaceBytes(it->second.descriptor);
       it=impl_->surfaces.erase(it);++retired;if(impl_->diagnostics)++impl_->stats.retired;
     }else ++it;

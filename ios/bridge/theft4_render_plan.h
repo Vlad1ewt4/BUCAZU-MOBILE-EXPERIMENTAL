@@ -100,6 +100,9 @@ struct Bytes {
   uint64_t generation = 0;
   std::array<uint64_t, 4> conversion{};
   std::vector<uint8_t> value;
+  // Immutable texture snapshots can share their existing byte allocation.
+  std::shared_ptr<const std::vector<uint8_t>> shared_value;
+  const std::vector<uint8_t>& Data() const { return shared_value ? *shared_value : value; }
 };
 struct Buffer {
   std::shared_ptr<const Bytes> source;

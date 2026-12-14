@@ -22,6 +22,11 @@ struct ColorReadback {
   uint64_t row_bytes=0;
   std::vector<uint8_t> bytes;
 };
+struct FrameQueueTiming {
+  uint64_t sequence=0,completed_sequence=0;
+  uint64_t slot_wait_ns=0,drawable_wait_ns=0,completed_gpu_ns=0;
+  uint32_t in_flight_limit=0,completed_buffers=0;
+};
 class FrameBackend {
  public:
   virtual ~FrameBackend()=default;
@@ -35,8 +40,11 @@ class FrameBackend {
   // The backend validates the complete immutable frame once. Accepted content
   // is returned only after submission succeeds; rejected frames leave the
   // caller's journal untouched. Producers need no second frame-wide traversal.
+  // Optional worker-local cache is borrowed for this synchronous call only.
+  // Each view is still validated against its owner, conversion and exact range.
   virtual bool Submit(std::shared_ptr<const FramePlan>,bool present,std::string& error,
-                      SurfaceContents* published=nullptr)=0;
+                      SurfaceContents* published=nullptr,FrameQueueTiming* timing=nullptr,
+                      IndexRangeCache* indices=nullptr)=0;
   virtual bool Drain(std::string& error)=0;
   virtual void Close()=0;
   // Explicit guest/validation readback only; never called by normal publication.

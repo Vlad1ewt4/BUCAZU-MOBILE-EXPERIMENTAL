@@ -72,7 +72,7 @@ if (bulb_trace_frame_ && command.bulb_trace) {
         image?uint32_t(image->format):0,image?image->width:0,image?image->height:0,
         command.texture_fetches[slot].dword_0,command.texture_fetches[slot].dword_1,command.texture_fetches[slot].dword_2,
         command.texture_fetches[slot].dword_3,command.texture_fetches[slot].dword_4,command.texture_fetches[slot].dword_5);
-    dump(fmt::format("-texture{}.bin",slot),resource.payload);
+    dump(fmt::format("-texture{}.bin",slot),resource.Payload());
     for (const auto& mip : resource.mip_levels)
       REXLOG_INFO("gta4-bulb: point=mip run={} frame={} seq={} slot={} level={} width={} height={} offset={} size={} row-length={} image-height={}",
                   bulb_run_,diagnostic_submitted_frame_,command.diagnostic_submit_sequence,slot,mip.level,mip.width,mip.height,

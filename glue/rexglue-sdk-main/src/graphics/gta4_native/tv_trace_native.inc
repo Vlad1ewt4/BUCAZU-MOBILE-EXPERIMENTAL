@@ -158,7 +158,7 @@ void Gta4NativeGraphicsSystem::RecordTvInputs(VkCommandBuffer cb,const NativeCom
         "image={} view={} lifetime={} exact={} dimensions={}x{} descriptor={} sampler={} "
         "lod={},{},{} filter={},{},{} realization={} binding-snapshot={:08X}",
         c.run,c.event,slot,resource?resource->handle:0,resource?resource->generation:0,
-        resource?resource->content_hash:0,resource?resource->payload.size():0,
+        resource?resource->content_hash:0,resource?resource->Payload().size():0,
         image?NativeVulkanHandleIdentity(image->resource.image):0,binding?NativeVulkanHandleIdentity(binding->view):0,
         image?image->descriptor_lifetime:0,exact,image?image->width:0,image?image->height:0,
         command.texture_descriptor_indices[slot],command.sampler_descriptor_indices[slot],
@@ -171,20 +171,21 @@ void Gta4NativeGraphicsSystem::RecordTvInputs(VkCommandBuffer cb,const NativeCom
       TvTraceLog("probe-unavailable",fmt::format("run={} event={} slot={} reason=consumed-view-unproven",c.run,c.event,slot));
       continue;
     }
-    if ((TvCommandRole(command)&1) && resource && !resource->payload.empty() &&
+    if ((TvCommandRole(command)&1) && resource && !resource->Payload().empty() &&
         tv_exported_cpu_generations_.size()<4096 && tv_exported_cpu_generations_.emplace(c.run,resource->generation).second) {
       const auto publish=[resource,c]() {
         auto directory=TvTraceDirectory(c.run);std::error_code error;
         std::filesystem::create_directories(directory,error);
         if(error){TvTraceLog("incomplete","reason=cpu-output-directory");return;}
         auto path=directory/fmt::format("cpu-{}.bin",resource->generation);
-        std::ofstream output(path,std::ios::binary);output.write(reinterpret_cast<const char*>(resource->payload.data()),std::streamsize(resource->payload.size()));output.close();
+        const auto& payload=resource->Payload();
+        std::ofstream output(path,std::ios::binary);output.write(reinterpret_cast<const char*>(payload.data()),std::streamsize(payload.size()));output.close();
         const auto* mip=resource->mip_levels.empty()?nullptr:&resource->mip_levels.front();
         TvTraceLog(output?"cpu-payload":"incomplete",fmt::format("run={} generation={} handle={:08X} width={} height={} format={} bytes={} row-length={} image-height={} offset={} xxh3={:016X} path={}",
             c.run,resource->generation,resource->handle,resource->info.width+1,resource->info.height+1,
-            uint32_t(resource->info.format),resource->payload.size(),mip?mip->buffer_row_length:0,
+            uint32_t(resource->info.format),payload.size(),mip?mip->buffer_row_length:0,
             mip?mip->buffer_image_height:0,mip?mip->payload_offset:0,
-            XXH3_64bits(resource->payload.data(),resource->payload.size()),path.string()));
+            XXH3_64bits(payload.data(),payload.size()),path.string()));
       };
       if(!EnqueueDeferredDiagnosticTask(publish)) RunLightProbeAnalysisInline(publish);
     }
@@ -281,7 +282,7 @@ void Gta4NativeGraphicsSystem::TraceTvImageLifecycle(std::string_view point,
       source.generation, NativeVulkanHandleIdentity(image.resource.image),
       NativeVulkanHandleIdentity(image.resource.view), image.descriptor_lifetime,
       image.created_frame, image.last_used_frame, image.last_use_serial, image.last_used_submission,
-      completed_command_buffer_submission_, source.gpu_produced, source.payload.size(),
+      completed_command_buffer_submission_, source.gpu_produced, source.Payload().size(),
       uint32_t(source.origin), source.virtual_lifetime, image.content.defined, image.content.resolved,
       image.content.last_resolved_frame, image.content.last_source_write_serial,
       image.aspect_content.color.writer_serial, image.aspect_content.color.ancestor_serial,

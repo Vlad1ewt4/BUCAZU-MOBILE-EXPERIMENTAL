@@ -9,6 +9,12 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <list>
+#include <iterator>
+#ifdef __APPLE__
+#include <sys/stat.h>
+#endif
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -18,6 +24,7 @@
 namespace theft4::astc {
 namespace {
 
+constexpr size_t kMaxMipCount = 128;
 constexpr size_t kMaxMipBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxTextureBytes = 256u * 1024u * 1024u;
 constexpr uint64_t kMaxCacheBytes = 1024ull * 1024ull * 1024ull;
@@ -93,7 +100,7 @@ bool ValidInput(const Input& input, std::string* error) {
     SetError(error, "Only BC1, BC2, and BC3 are supported.");
     return false;
   }
-  if (!input.width || !input.height || input.mips.empty() || input.mips.size() > 128 ||
+  if (!input.width || !input.height || input.mips.empty() || input.mips.size() > kMaxMipCount ||
       input.payload.empty() || input.payload.size() > kMaxTextureBytes) {
     SetError(error, "Texture dimensions or payload are outside the preparation limit.");
     return false;
@@ -141,13 +148,14 @@ void DecodeBlock(const uint8_t* block, BcFormat format, uint8_t* rgba,
   const uint8_t* color = block + (format == BcFormat::kBc1 ? 0 : 8);
   const uint16_t c0 = uint16_t(color[0]) | (uint16_t(color[1]) << 8);
   const uint16_t c1 = uint16_t(color[2]) | (uint16_t(color[3]) << 8);
+  const auto a = Rgb565(c0);
+  const auto b = Rgb565(c1);
+  const bool transparent = format == BcFormat::kBc1 && c0 <= c1;
   std::array<std::array<uint8_t, 4>, 4> palette{};
   for (uint32_t component = 0; component < 3; ++component) {
-    const auto a = Rgb565(c0);
-    const auto b = Rgb565(c1);
     palette[0][component] = a[component];
     palette[1][component] = b[component];
-    if (format == BcFormat::kBc1 && c0 <= c1) {
+    if (transparent) {
       palette[2][component] = uint8_t((uint32_t(a[component]) + b[component]) / 2);
       palette[3][component] = 0;
     } else {
@@ -156,7 +164,7 @@ void DecodeBlock(const uint8_t* block, BcFormat format, uint8_t* rgba,
     }
   }
   palette[0][3] = palette[1][3] = palette[2][3] = 255;
-  palette[3][3] = format == BcFormat::kBc1 && c0 <= c1 ? 0 : 255;
+  palette[3][3] = transparent ? 0 : 255;
   const uint32_t color_indices = uint32_t(color[4]) | (uint32_t(color[5]) << 8) |
                                  (uint32_t(color[6]) << 16) | (uint32_t(color[7]) << 24);
   std::array<uint8_t, 8> alpha_palette{};
@@ -194,8 +202,16 @@ void DecodeBlock(const uint8_t* block, BcFormat format, uint8_t* rgba,
   }
 }
 
-bool DecodeMip(const Input& input, const Mip& mip, std::vector<uint8_t>& rgba) {
-  rgba.assign(size_t(mip.width) * mip.height * mip.depth * 4, uint8_t{});
+size_t DecodedMipBytes(const Mip& mip) {
+  return size_t(mip.width) * mip.height * mip.depth * 4;
+}
+
+size_t EncodedMipBytes(const Mip& mip) {
+  return size_t((mip.width + 3) / 4) * ((mip.height + 3) / 4) * 16;
+}
+
+// Call after ValidInput. Every pixel covered by the declared extent is written.
+void DecodeMip(const Input& input, const Mip& mip, uint8_t* rgba) {
   const uint32_t block_bytes = input.format == BcFormat::kBc1 ? 8 : 16;
   const uint32_t block_width = (mip.width + 3) / 4;
   const uint32_t block_height = (mip.height + 3) / 4;
@@ -204,7 +220,7 @@ bool DecodeMip(const Input& input, const Mip& mip, std::vector<uint8_t>& rgba) {
                                       ? mip.buffer_image_height / 4 : block_height;
   const uint8_t* source = input.payload.data() + mip.payload_offset;
   for (uint32_t z = 0; z < mip.depth; ++z) {
-    uint8_t* destination = rgba.data() + size_t(z) * mip.width * mip.height * 4;
+    uint8_t* destination = rgba + size_t(z) * mip.width * mip.height * 4;
     for (uint32_t by = 0; by < block_height; ++by) {
       for (uint32_t bx = 0; bx < block_width; ++bx) {
         const size_t block_index =
@@ -214,41 +230,184 @@ bool DecodeMip(const Input& input, const Mip& mip, std::vector<uint8_t>& rgba) {
       }
     }
   }
+}
+
+bool AllocatePayload(const Input& input, Prepared& candidate, std::string* error) {
+  const bool astc = candidate.format == OutputFormat::kAstc4x4;
+  size_t offset = 0;
+  candidate.mips.reserve(input.mips.size());
+  for (Mip mip : input.mips) {
+    const auto bytes = astc ? EncodedMipBytes(mip) : DecodedMipBytes(mip);
+    if (bytes > kMaxMipBytes || bytes > kMaxTextureBytes - offset) {
+      SetError(error, astc ? "ASTC texture exceeds the preparation limit."
+                           : "Decoded texture exceeds the memory limit.");
+      return false;
+    }
+    mip.buffer_row_length = 0;
+    mip.buffer_image_height = 0;
+    mip.payload_offset = offset;
+    mip.payload_size = bytes;
+    candidate.mips.push_back(mip);
+    offset += bytes;
+  }
+  candidate.payload.resize(offset);
   return true;
 }
 
-bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& output) {
+using EncoderContext = std::unique_ptr<astcenc_context, decltype(&astcenc_context_free)>;
+
+bool EnsureEncoder(EncoderContext& encoder, std::string* error) {
+  if (encoder) return true;
+  astcenc_config config{};
+  if (astcenc_config_init(ASTCENC_PRF_LDR, 4, 4, 1, ASTCENC_PRE_FAST, 0, &config) !=
+      ASTCENC_SUCCESS) {
+    SetError(error, "ASTC encoder configuration failed.");
+    return false;
+  }
+  astcenc_context* context = nullptr;
+  const auto result = astcenc_context_alloc(&config, 1, &context);
+  EncoderContext candidate{context, astcenc_context_free};
+  if (result != ASTCENC_SUCCESS || !candidate) {
+    SetError(error, "ASTC encoder allocation failed.");
+    return false;
+  }
+  encoder = std::move(candidate);
+  return true;
+}
+
+// A hit must still refer to the same on-disk generation. Never hold the
+// index lock while reading storage, encoding blocks or submitting uploads.
+struct FileStamp {
+#ifdef __APPLE__
+  dev_t device;
+  ino_t inode;
+  off_t bytes;
+  time_t modified, changed;
+  long modified_ns, changed_ns;
+#else
+  uintmax_t bytes;
+  std::filesystem::file_time_type modified;
+#endif
+  bool operator==(const FileStamp&) const = default;
+};
+
+bool Stamp(const std::filesystem::path& path, FileStamp& stamp) {
+#ifdef __APPLE__
+  struct stat s{};
+  if (::stat(path.c_str(), &s) || !S_ISREG(s.st_mode)) return false;
+  stamp = {s.st_dev, s.st_ino, s.st_size, s.st_mtimespec.tv_sec, s.st_ctimespec.tv_sec,
+           s.st_mtimespec.tv_nsec, s.st_ctimespec.tv_nsec};
+#else
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(path, ec)) return false;
-  std::ifstream file(path, std::ios::binary);
+  stamp.bytes = std::filesystem::file_size(path, ec);
+  if (ec) return false;
+  stamp.modified = std::filesystem::last_write_time(path, ec);
+  if (ec) return false;
+#endif
+  return true;
+}
+
+class UploadCache {
+  static constexpr size_t kBudget = 16u << 20, kEntries = 512, kMaxUpload = 1u << 20;
+  struct Entry {
+    std::filesystem::path path;
+    FileStamp stamp;
+    std::vector<Mip> layout;
+    std::shared_ptr<const Prepared> data;
+    size_t charge;
+  };
+  std::mutex mutex;
+  std::list<Entry> entries;
+  std::unordered_map<std::filesystem::path, std::list<Entry>::iterator> index;
+  size_t used = 0;
+  size_t budget = kBudget;
+
+  void Erase(std::list<Entry>::iterator it) {
+    used -= it->charge;
+    index.erase(it->path);
+    entries.erase(it);
+  }
+
+ public:
+  std::shared_ptr<const Prepared> Find(const std::filesystem::path& path,
+                                      const FileStamp& stamp, const Input& input) {
+    std::lock_guard lock(mutex);
+    auto hit = index.find(path);
+    if (hit == index.end()) return {};
+    auto it = hit->second;
+    if (it->stamp != stamp ||
+        !std::equal(it->layout.begin(), it->layout.end(), input.mips.begin(), input.mips.end())) {
+      Erase(it);
+      return {};
+    }
+    entries.splice(entries.begin(), entries, it);
+    return it->data;
+  }
+
+  std::shared_ptr<const Prepared> Store(const std::filesystem::path& path,
+                                       const FileStamp& stamp, const Input& input, Prepared& data) {
+    if (data.payload.capacity() > kMaxUpload) return {};
+    const size_t charge = sizeof(Entry) + sizeof(Prepared) + 256 + data.payload.capacity() +
+        (data.mips.capacity() + input.mips.size()) * sizeof(Mip) +
+        2 * path.native().size() * sizeof(std::filesystem::path::value_type);
+    if (charge > kBudget) return {};
+    auto owner = std::make_shared<const Prepared>(std::move(data));
+    Entry entry{path, stamp, {input.mips.begin(), input.mips.end()}, owner, charge};
+    std::lock_guard lock(mutex);
+    if (auto hit = index.find(path); hit != index.end()) Erase(hit->second);
+    if (charge > budget) return owner;
+    while (entries.size() >= kEntries || used + charge > budget) Erase(std::prev(entries.end()));
+    entries.push_front(std::move(entry));
+    index.emplace(path, entries.begin());
+    used += charge;
+    return owner;
+  }
+
+  void Clear(bool pressure = false) {
+    std::lock_guard lock(mutex);
+    if (pressure) budget = 4u << 20;
+    index.clear();
+    entries.clear();
+    used = 0;
+  }
+};
+UploadCache uploads;
+
+bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& output,
+               bool regular_file_known = false) {
+  std::error_code ec;
+  if (!regular_file_known && !std::filesystem::is_regular_file(path, ec)) return false;
+  // Validate the size of the file we actually opened. A concurrent cache
+  // writer can replace the pathname while this handle still reads the old file.
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  const auto file_size = file.tellg();
+  if (file_size < std::streamoff(sizeof(CacheHeader))) return false;
+  file.seekg(0);
   CacheHeader header{};
   file.read(reinterpret_cast<char*>(&header), sizeof(header));
   if (!file || std::memcmp(header.magic, kMagic.data(), kMagic.size()) ||
       header.schema != 1 || header.source_format != uint32_t(input.format) ||
       header.source_hash != input.content_hash || header.width != input.width ||
       header.height != input.height || header.mip_count != input.mips.size() ||
+      header.mip_count > kMaxMipCount ||
       header.payload_size > kMaxTextureBytes) return false;
   const uint64_t expected_size = sizeof(header) +
       uint64_t(header.mip_count) * sizeof(CacheMip) + header.payload_size;
-  if (std::filesystem::file_size(path, ec) != expected_size || ec) return false;
-  std::vector<CacheMip> disk_mips(header.mip_count);
+  if (uint64_t(file_size) != expected_size) return false;
+  std::array<CacheMip, kMaxMipCount> disk_mips;
   file.read(reinterpret_cast<char*>(disk_mips.data()),
-            std::streamsize(disk_mips.size() * sizeof(CacheMip)));
+            std::streamsize(header.mip_count * sizeof(CacheMip)));
+  if (!file) return false;
   Prepared candidate;
   candidate.format = OutputFormat::kAstc4x4;
-  candidate.payload.resize(size_t(header.payload_size));
-  file.read(reinterpret_cast<char*>(candidate.payload.data()),
-            std::streamsize(candidate.payload.size()));
-  if (!file || Checksum(candidate.payload) != header.payload_checksum) return false;
-  for (size_t i = 0; i < disk_mips.size(); ++i) {
+  candidate.mips.reserve(header.mip_count);
+  for (size_t i = 0; i < header.mip_count; ++i) {
     const CacheMip& disk = disk_mips[i];
     const Mip& source = input.mips[i];
-    const uint64_t expected_mip_bytes =
-        uint64_t((source.width + 3) / 4) * ((source.height + 3) / 4) * 16;
     if (disk.level != source.level || disk.width != source.width ||
         disk.height != source.height || disk.base_array_layer != source.base_array_layer ||
-        disk.size != expected_mip_bytes || disk.offset > candidate.payload.size() ||
-        disk.size > candidate.payload.size() - disk.offset) return false;
+        disk.size != EncodedMipBytes(source) || disk.offset > header.payload_size ||
+        disk.size > header.payload_size - disk.offset) return false;
     Mip mip = source;
     mip.buffer_row_length = 0;
     mip.buffer_image_height = 0;
@@ -256,6 +415,10 @@ bool ReadCache(const std::filesystem::path& path, const Input& input, Prepared& 
     mip.payload_size = size_t(disk.size);
     candidate.mips.push_back(mip);
   }
+  candidate.payload.resize(size_t(header.payload_size));
+  file.read(reinterpret_cast<char*>(candidate.payload.data()),
+            std::streamsize(candidate.payload.size()));
+  if (!file || Checksum(candidate.payload) != header.payload_checksum) return false;
   candidate.cache_hit = true;
   candidate.cache_persisted = true;
   output = std::move(candidate);
@@ -317,6 +480,8 @@ bool WriteCache(const std::filesystem::path& path, const Input& input,
 
 std::string TextureCacheKey(const Input& input) { return CacheKey(input); }
 
+void TrimRuntimeUploads() { uploads.Clear(true); }
+
 bool PrimeRuntimeCache(const std::filesystem::path& root, std::string* error) {
   std::lock_guard lock(cache_mutex);
   bool valid = false;
@@ -358,6 +523,7 @@ bool DeletePreparedCache(const std::filesystem::path& root, std::string* error) 
   }
   std::filesystem::remove_all(root / "astc-v1", ec);
   cache_usage.erase((root / "astc-v1").string());
+  uploads.Clear();
   if (ec) { SetError(error, "Some prepared textures could not be deleted. Try again before Play."); return false; }
   return true;
 }
@@ -366,27 +532,16 @@ bool DecodeToRgba8(const Input& input, Prepared& output, std::string* error) {
   if (!ValidInput(input, error)) return false;
   Prepared candidate;
   candidate.format = OutputFormat::kRgba8;
-  std::vector<uint8_t> rgba;
-  for (const Mip& source : input.mips) {
-    DecodeMip(input, source, rgba);
-    if (candidate.payload.size() + rgba.size() > kMaxTextureBytes) {
-      SetError(error, "Decoded texture exceeds the memory limit.");
-      return false;
-    }
-    Mip mip = source;
-    mip.buffer_row_length = 0;
-    mip.buffer_image_height = 0;
-    mip.payload_offset = candidate.payload.size();
-    mip.payload_size = rgba.size();
-    candidate.payload.insert(candidate.payload.end(), rgba.begin(), rgba.end());
-    candidate.mips.push_back(mip);
-  }
+  if (!AllocatePayload(input, candidate, error)) return false;
+  for (size_t i = 0; i < input.mips.size(); ++i)
+    DecodeMip(input, input.mips[i], candidate.payload.data() + candidate.mips[i].payload_offset);
   output = std::move(candidate);
   return true;
 }
 
-bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation_root,
-                    Prepared& output, std::string* error) {
+static bool PrepareAstcImpl(const Input& input, const std::filesystem::path& preparation_root,
+                            Prepared& output, std::string* error,
+                            std::shared_ptr<const Prepared>* borrowed) {
   if (!ValidInput(input, error)) return false;
   for (const Mip& mip : input.mips) {
     if (mip.depth != 1) {
@@ -395,57 +550,52 @@ bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation
     }
   }
   const auto path = preparation_root / "astc-v1" / (CacheKey(input) + ".bin");
-  if (ReadCache(path, input, output)) return true;
+  FileStamp before{};
+  const bool stamped = borrowed && Stamp(path, before);
+  if (stamped) {
+    *borrowed = uploads.Find(path, before, input);
+    if (*borrowed) return true;
+  }
+  if (ReadCache(path, input, output, stamped)) {
+    // Only admit fully checked files that stayed unchanged across the read.
+    FileStamp after{};
+    if (stamped && Stamp(path, after) && before == after)
+      *borrowed = uploads.Store(path, before, input, output);
+    return true;
+  }
 
-  astcenc_config config{};
-  if (astcenc_config_init(ASTCENC_PRF_LDR, 4, 4, 1, ASTCENC_PRE_FAST, 0, &config) !=
-      ASTCENC_SUCCESS) {
-    SetError(error, "ASTC encoder configuration failed.");
-    return false;
-  }
-  astcenc_context* context = nullptr;
-  if (astcenc_context_alloc(&config, 1, &context) != ASTCENC_SUCCESS || !context) {
-    SetError(error, "ASTC encoder allocation failed.");
-    return false;
-  }
   Prepared candidate;
   candidate.format = OutputFormat::kAstc4x4;
+  if (!AllocatePayload(input, candidate, error)) return false;
+  // The fixed-quality single-thread encoder can process multiple images after
+  // reset. Each caller thread owns its context and releases it at thread exit.
+  static thread_local EncoderContext encoder{nullptr, astcenc_context_free};
+  if (!EnsureEncoder(encoder, error)) return false;
   std::vector<uint8_t> rgba;
   const astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
-  bool success = true;
-  for (const Mip& source : input.mips) {
-    DecodeMip(input, source, rgba);
-    const uint64_t encoded_bytes =
-        uint64_t((source.width + 3) / 4) * ((source.height + 3) / 4) * 16;
-    if (encoded_bytes > kMaxMipBytes ||
-        candidate.payload.size() + encoded_bytes > kMaxTextureBytes) {
-      SetError(error, "ASTC texture exceeds the preparation limit.");
-      success = false;
-      break;
-    }
-    Mip mip = source;
-    mip.buffer_row_length = 0;
-    mip.buffer_image_height = 0;
-    mip.payload_offset = candidate.payload.size();
-    mip.payload_size = size_t(encoded_bytes);
-    candidate.payload.resize(candidate.payload.size() + size_t(encoded_bytes));
+  for (size_t i = 0; i < input.mips.size(); ++i) {
+    const auto& source = input.mips[i];
+    const auto& mip = candidate.mips[i];
+    rgba.resize(DecodedMipBytes(source));
+    DecodeMip(input, source, rgba.data());
     void* slice = rgba.data();
     astcenc_image image{source.width, source.height, 1, ASTCENC_TYPE_U8, &slice};
-    if (astcenc_compress_image(context, &image, &swizzle,
-                              candidate.payload.data() + mip.payload_offset,
-                              mip.payload_size, 0) != ASTCENC_SUCCESS) {
+    const auto result = astcenc_compress_image(encoder.get(), &image, &swizzle,
+        candidate.payload.data() + mip.payload_offset, mip.payload_size, 0);
+    if (result != ASTCENC_SUCCESS || astcenc_compress_reset(encoder.get()) != ASTCENC_SUCCESS) {
+      encoder.reset();
       SetError(error, "ASTC compression failed.");
-      success = false;
-      break;
+      return false;
     }
-    candidate.mips.push_back(mip);
-    astcenc_compress_reset(context);
   }
-  astcenc_context_free(context);
-  if (!success) return false;
   candidate.cache_persisted = WriteCache(path, input, candidate);
   output = std::move(candidate);
   return true;
+}
+
+bool PrepareAstc4x4(const Input& input, const std::filesystem::path& preparation_root,
+                    Prepared& output, std::string* error) {
+  return PrepareAstcImpl(input, preparation_root, output, error, nullptr);
 }
 
 bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
@@ -460,10 +610,11 @@ bool PrepareForBackend(const Input& input, const BackendPolicy& policy,
   std::string preparation_error;
   const bool use_astc = policy.astc_enabled && policy.astc_supported &&
       !policy.preparation_root.empty() &&
-      PrepareAstc4x4(input, policy.preparation_root, candidate.converted, &preparation_error);
+      PrepareAstcImpl(input, policy.preparation_root, candidate.converted, &preparation_error,
+                      policy.share_cached_astc ? &candidate.borrowed : nullptr);
   if (use_astc) {
     candidate.storage = PayloadStorage::Astc4x4;
-    candidate.outcome = candidate.converted.cache_hit ? PreparationOutcome::AstcCacheHit
+    candidate.outcome = candidate.View().cache_hit ? PreparationOutcome::AstcCacheHit
                                                    : PreparationOutcome::AstcEncoded;
   } else {
     if (!policy.rgba8_supported) {

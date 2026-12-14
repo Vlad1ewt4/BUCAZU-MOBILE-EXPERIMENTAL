@@ -1,6 +1,7 @@
 #include "theft4_retail_mode.h"
 #include "theft4_trait_cache.h"
 #include "theft4_native_metal.h"
+#include "theft4_rect_clear_shader.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -60,6 +61,7 @@ struct Renderer::Impl {
     auto operator<=>(const ClearKey&) const = default;
   };
   struct ClearPipeline { id<MTLRenderPipelineState> pipeline;id<MTLDepthStencilState> depth; };
+  struct ClearFunctions { id<MTLFunction> vertex=nil;id<MTLFunction> fragment=nil; };
   std::map<ClearKey,ClearPipeline> clears;
   std::map<std::array<uint32_t,16>,id<MTLDepthStencilState>> depth_states;
   id<MTLDepthStencilState> DepthState(MTLDepthStencilDescriptor* descriptor) {
@@ -77,9 +79,11 @@ struct Renderer::Impl {
     auto state=[device newDepthStencilStateWithDescriptor:descriptor];
     if(state)depth_states.emplace(key,state);return state;
   }
-  std::map<uint32_t,id<MTLLibrary>> clear_libraries;
+  id<MTLLibrary> rect_clear_library=nil;
+  std::array<ClearFunctions,kRectClearSignatureCount> clear_functions{};
   bool clear_recipes_dirty=false;
   id<MTLRenderPipelineState> BuildState(MTLRenderPipelineDescriptor*,std::string&);
+  bool PrepareClearFunctions(uint32_t signature,std::string&);
   const ClearPipeline* PrepareClear(const ClearKey&,std::string&);
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = nil;
@@ -114,42 +118,45 @@ id<MTLRenderPipelineState> Renderer::Impl::BuildState(MTLRenderPipelineDescripto
   if (!state) { error = Description(e); return nil; }
   return state;
 }
+bool Renderer::Impl::PrepareClearFunctions(uint32_t signature,std::string& error) {
+  auto& functions=clear_functions[signature];
+  if(functions.vertex&&functions.fragment)return true;
+
+  NSString* vertex_name=[NSString stringWithUTF8String:kRectClearVertexName];
+  NSString* fragment_name=[NSString stringWithUTF8String:RectClearFragmentName(signature).c_str()];
+  auto library=rect_clear_library;
+  functions.vertex=[library newFunctionWithName:vertex_name];
+  functions.fragment=[library newFunctionWithName:fragment_name];
+  if(functions.vertex&&functions.fragment)return true;
+
+  // Standalone tools and older shader packs can still supply the same utility
+  // through Metal's source compiler. The normal app bundles its library.
+  NSError* e=nil;
+  auto options=[MTLCompileOptions new];options.languageVersion=MTLLanguageVersion2_4;
+  {
+    CompilationTimer timer(compilation.library_ms);
+    const auto source=RectClearShaderSource(signature);
+    library=[device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:&e];
+  }
+  if(!library){error=Description(e);return false;}
+  functions.vertex=[library newFunctionWithName:vertex_name];
+  functions.fragment=[library newFunctionWithName:fragment_name];
+  if(!functions.vertex||!functions.fragment)return Error(error,"Metal rectangular clear shader entry point is missing");
+  return true;
+}
 const Renderer::Impl::ClearPipeline* Renderer::Impl::PrepareClear(const ClearKey& key,std::string& error) {
   auto& cache=clears;
   auto found=cache.find(key);
   if(found==cache.end()) {
     // This utility pipeline is cached by attachment shape and aspect mask.
     // No guest constants, draw state, blend state or shaders participate.
-    std::string source="#include <metal_stdlib>\nusing namespace metal;\n"
-      "struct V { float4 p [[position]]; };\n"
-      "vertex V clear_vs(uint id [[vertex_id]]) { const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return V{float4(p[id],0,1)}; }\n";
-    bool output=key.depth;
-    for(size_t i=0;i<4;++i)output|=key.formats[i]!=MTLPixelFormatInvalid;
-    if(output) {
-      source+="struct O { ";
-      for(size_t i=0;i<4;++i)if(key.formats[i]!=MTLPixelFormatInvalid)
-        source+="float4 c"+std::to_string(i)+" [[color("+std::to_string(i)+")]]; ";
-      if(key.depth)source+="float d [[depth(any)]]; ";
-      source+="};\nfragment O clear_fs(constant float4* data [[buffer(0)]]) { O o; ";
-      for(size_t i=0;i<4;++i)if(key.formats[i]!=MTLPixelFormatInvalid)
-        source+="o.c"+std::to_string(i)+"=data[0]; ";
-      if(key.depth)source+="o.d=data[1].x; ";
-      source+="return o; }\n";
-    }else source+="fragment void clear_fs() {}\n";
-    uint32_t signature=key.depth?16u:0u;
-    for(size_t i=0;i<4;++i)if(key.formats[i]!=MTLPixelFormatInvalid)signature|=1u<<i;
-    id<MTLLibrary> library=nil;
-    if(auto cached=clear_libraries.find(signature);cached!=clear_libraries.end())library=cached->second;
-    else {
-      NSError* e=nil;auto options=[MTLCompileOptions new];options.languageVersion=MTLLanguageVersion2_4;
-      CompilationTimer timer(compilation.library_ms);
-      library=[device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:&e];
-      if(!library){error=Description(e);return nullptr;}
-      clear_libraries.emplace(signature,library);
-    }
+    uint32_t signature=key.depth?kRectClearDepthBit:0u;
+    for(size_t i=0;i<kRectClearColorSlots;++i)if(key.formats[i]!=MTLPixelFormatInvalid)signature|=1u<<i;
+    if(!PrepareClearFunctions(signature,error))return nullptr;
+    const auto& functions=clear_functions[signature];
     auto fixed=[MTLRenderPipelineDescriptor new];fixed.label=@"Theft4 Rectangular Attachment Clear";
-    fixed.vertexFunction=[library newFunctionWithName:@"clear_vs"];
-    fixed.fragmentFunction=[library newFunctionWithName:@"clear_fs"];fixed.rasterSampleCount=key.samples;
+    fixed.vertexFunction=functions.vertex;
+    fixed.fragmentFunction=functions.fragment;fixed.rasterSampleCount=key.samples;
     for(size_t i=0;i<4;++i){fixed.colorAttachments[i].pixelFormat=key.formats[i];
       fixed.colorAttachments[i].writeMask=(key.colors&(1u<<i)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;}
     fixed.depthAttachmentPixelFormat=key.formats[4];fixed.stencilAttachmentPixelFormat=key.formats[5];
@@ -363,6 +370,12 @@ std::shared_ptr<const Pipeline> Renderer::MakeDepthVariant(const Pipeline& base,
   if(!result->depth_stencil){error="Metal depth state creation failed";return {};}
   error.clear();return result;
 }
+void Renderer::ConfigureRectClearLibrary(const std::string& directory) {
+  if(!Ready()||directory.empty()||impl_->rect_clear_library)return;
+  const auto path=std::filesystem::path(directory)/(std::string(kRectClearLibraryName)+".metallib");
+  NSURL* url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+  impl_->rect_clear_library=[Device() newLibraryWithURL:url error:nil];
+}
 void Renderer::ConfigurePipelineArchive(const std::string& path) {
   if(!Ready()||path.empty()||impl_->archive)return;
   try {
@@ -564,13 +577,25 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
       return Error(error, "Invalid Metal vertex range");
     maximum = d.first_vertex + d.vertex_count - 1;
   }
-  for (NSUInteger s = 0; s < kGameVertexStreamCount; ++s) if (p.vertex_streams & (1u << s)) {
+  static_assert(kGameVertexStreamCount<32);
+  const uint32_t active_streams=p.vertex_streams&((1u<<kGameVertexStreamCount)-1);
+  for (auto streams=active_streams;streams;streams&=streams-1) {
+    const NSUInteger s=std::countr_zero(streams);
     const NSUInteger last=(p.instance_streams & (1u<<s)) ? d.instance_count-1 : maximum;
     if (last > (std::numeric_limits<NSUInteger>::max() - p.attribute_extents[s]) / p.strides[s] ||
         !impl_->ValidView<Diagnostics>(d.vertices[s], last * p.strides[s] + p.attribute_extents[s]))
       return Error(error, "Invalid Metal vertex stream range");
   }
+  // Pack the bindings while validating, then issue only the changed range for
+  // each stage. The draw retains the objects and rejected packets never touch
+  // the encoder or its cached state.
+  auto& cached=impl_->state;
+  // Every active slot is assigned by the validation loops. Fill holes
+  // only inside ranges actually sent to Metal, never read untouched slots.
+  id<MTLTexture> __unsafe_unretained textures[2][31];
+  id<MTLSamplerState> __unsafe_unretained samplers[2][16];
   uint32_t texture_masks[2]{}, sampler_masks[2]{};
+  uint32_t changed_textures[2]{}, changed_samplers[2]{};
   for (const auto& b : d.textures) {
     const unsigned s = b.stage == Stage::Vertex ? 0 : 1;
     const auto& abi = s ? p.fragment : p.vertex;
@@ -580,21 +605,29 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
     const auto& traits=impl_->ShapeFor<Diagnostics>(b.texture);
     if(traits.framebuffer_only||traits.type!=abi.texture_types[b.index])
       return Error(error, "Invalid Metal texture binding");
-    texture_masks[s] |= 1u << b.index;
+    const uint32_t bit=1u<<b.index;
+    texture_masks[s]|=bit;
+    textures[s][b.index]=b.texture;
+    const auto& previous=s?cached.fragment_textures:cached.vertex_textures;
+    if(previous[b.index]!=(__bridge const void*)b.texture)changed_textures[s]|=bit;
   }
   for (const auto& b : d.samplers) {
     const unsigned s = b.stage == Stage::Vertex ? 0 : 1;
     const auto& abi = s ? p.fragment : p.vertex;
     if ((b.stage!=Stage::Vertex&&b.stage!=Stage::Fragment) || b.index >= 16 || !b.sampler || !(abi.samplers & (1u << b.index)) ||
         (sampler_masks[s] & (1u << b.index))) return Error(error, "Invalid Metal sampler binding");
-    sampler_masks[s] |= 1u << b.index;
+    const uint32_t bit=1u<<b.index;
+    sampler_masks[s]|=bit;
+    samplers[s][b.index]=b.sampler;
+    const auto& previous=s?cached.fragment_samplers:cached.vertex_samplers;
+    if(previous[b.index]!=(__bridge const void*)b.sampler)changed_samplers[s]|=bit;
   }
   if (texture_masks[0] != p.vertex.textures || texture_masks[1] != p.fragment.textures ||
       sampler_masks[0] != p.vertex.samplers || sampler_masks[1] != p.fragment.samplers)
     return Error(error, "Incomplete Metal game resource bindings");
   // Admission is complete. No binding changes happen before every range and
   // interface has been checked, so a rejected packet cannot corrupt a later draw.
-  auto e = impl_->encoder;auto& cached=impl_->state;auto& stats=impl_->stats;
+  auto e=impl_->encoder;auto& stats=impl_->stats;
   const bool first=!cached.valid;
   const auto changed=[&](bool difference,auto&& apply) {
     if(first||difference){apply();if constexpr(Diagnostics)++stats.state_calls;}else {if constexpr(Diagnostics)++stats.avoided_calls;}
@@ -631,41 +664,41 @@ template<bool Diagnostics> bool Frame::EncodeImpl(const Draw& d, std::string& er
     if(p.vertex.constant_bytes[i])buffer(Stage::Vertex,i,d.constants[i]);
     if(p.fragment.constant_bytes[i])buffer(Stage::Fragment,i,d.constants[i]);
   }
-  for(NSUInteger slot=0;slot<kGameVertexStreamCount;++slot)if(p.vertex_streams&(1u<<slot))
+  for(auto streams=active_streams;streams;streams&=streams-1) {
+    const NSUInteger slot=std::countr_zero(streams);
     buffer(Stage::Vertex,slot+8,d.vertices[slot]);
-  // Batch each changed stage range in one driver call. The draw still owns
-  // and validates every texture/sampler; unused holes are explicitly nil.
-  for(Stage stage:{Stage::Vertex,Stage::Fragment}) {
-    id<MTLTexture> __unsafe_unretained textures[31]={};
-    auto& previous=stage==Stage::Vertex?cached.vertex_textures:cached.fragment_textures;
-    NSUInteger first_changed=31,last_changed=0;
-    for(const auto& binding:d.textures)if(binding.stage==stage) {
-      textures[binding.index]=binding.texture;
-      const auto object=(__bridge const void*)binding.texture;
-      if(previous[binding.index]==object){if constexpr(Diagnostics)++stats.avoided_calls;continue;}
-      first_changed=std::min(first_changed,binding.index);last_changed=std::max(last_changed,binding.index);
+  }
+  // Stock shaders use compact masks. Sparse host bindings still clear holes
+  // with nil, keeping a single driver call per changed stage and binding kind.
+  const auto holes=[](uint32_t active,NSUInteger first,NSUInteger end) {
+    // Textures occupy 0..30 and samplers 0..15. end is exclusive and <=31.
+    return ((uint32_t{1}<<end)-(uint32_t{1}<<first))&~active;
+  };
+  for(unsigned s=0;s<2;++s) {
+    if constexpr(Diagnostics) {
+      stats.avoided_calls+=std::popcount(texture_masks[s]&~changed_textures[s]);
+      stats.avoided_calls+=std::popcount(sampler_masks[s]&~changed_samplers[s]);
     }
-    if(first_changed!=31) {
-      const auto range=NSMakeRange(first_changed,last_changed-first_changed+1);
-      if(stage==Stage::Vertex)[e setVertexTextures:textures+first_changed withRange:range];
-      else [e setFragmentTextures:textures+first_changed withRange:range];
-      for(NSUInteger i=first_changed;i<=last_changed;++i)previous[i]=(__bridge const void*)textures[i];
+    if(const auto mask=changed_textures[s]) {
+      const NSUInteger first_slot=std::countr_zero(mask),end_slot=std::bit_width(mask);
+      const auto range=NSMakeRange(first_slot,end_slot-first_slot);
+      for(auto bits=holes(texture_masks[s],first_slot,end_slot);bits;bits&=bits-1)
+        textures[s][std::countr_zero(bits)]=nil;
+      if(s==0)[e setVertexTextures:textures[s]+first_slot withRange:range];
+      else [e setFragmentTextures:textures[s]+first_slot withRange:range];
+      auto& previous=s?cached.fragment_textures:cached.vertex_textures;
+      for(NSUInteger i=first_slot;i<end_slot;++i)previous[i]=(__bridge const void*)textures[s][i];
       if constexpr(Diagnostics)++stats.texture_calls;
     }
-    id<MTLSamplerState> __unsafe_unretained samplers[16]={};
-    auto& old_samplers=stage==Stage::Vertex?cached.vertex_samplers:cached.fragment_samplers;
-    first_changed=16;last_changed=0;
-    for(const auto& binding:d.samplers)if(binding.stage==stage) {
-      samplers[binding.index]=binding.sampler;
-      const auto object=(__bridge const void*)binding.sampler;
-      if(old_samplers[binding.index]==object){if constexpr(Diagnostics)++stats.avoided_calls;continue;}
-      first_changed=std::min(first_changed,binding.index);last_changed=std::max(last_changed,binding.index);
-    }
-    if(first_changed!=16) {
-      const auto range=NSMakeRange(first_changed,last_changed-first_changed+1);
-      if(stage==Stage::Vertex)[e setVertexSamplerStates:samplers+first_changed withRange:range];
-      else [e setFragmentSamplerStates:samplers+first_changed withRange:range];
-      for(NSUInteger i=first_changed;i<=last_changed;++i)old_samplers[i]=(__bridge const void*)samplers[i];
+    if(const auto mask=changed_samplers[s]) {
+      const NSUInteger first_slot=std::countr_zero(mask),end_slot=std::bit_width(mask);
+      const auto range=NSMakeRange(first_slot,end_slot-first_slot);
+      for(auto bits=holes(sampler_masks[s],first_slot,end_slot);bits;bits&=bits-1)
+        samplers[s][std::countr_zero(bits)]=nil;
+      if(s==0)[e setVertexSamplerStates:samplers[s]+first_slot withRange:range];
+      else [e setFragmentSamplerStates:samplers[s]+first_slot withRange:range];
+      auto& previous=s?cached.fragment_samplers:cached.vertex_samplers;
+      for(NSUInteger i=first_slot;i<end_slot;++i)previous[i]=(__bridge const void*)samplers[s][i];
       if constexpr(Diagnostics)++stats.sampler_calls;
     }
   }

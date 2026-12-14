@@ -28,5 +28,36 @@ int main() {
     pad = {};
     theft4_touch_merge(&pad);
     assert(pad.buttons == 0 && pad.lx == 0 && pad.ry == 0);
+    theft4_touch_store({0x1000, 255, 0});
+    theft4_touch_store({0x2000, 0, 255});
+    theft4_touch_store({});
+    auto tap = theft4_touch_merge(&pad);
+    assert(pad.buttons == 0x3000 && pad.left_trigger == 255 && pad.right_trigger == 255);
+    pad = {};
+    assert(theft4_touch_merge(&pad) != tap && pad.buttons == 0 &&
+           pad.left_trigger == 0 && pad.right_trigger == 0);
+    theft4_touch_store({0x3000, 255, 255});
+    theft4_touch_cancel({0x2000, 0, 255});
+    theft4_touch_merge(&pad);
+    assert(pad.buttons == 0x2000 && pad.left_trigger == 0 && pad.right_trigger == 255);
+    theft4_touch_store({0x1000, 255, 0});
+    theft4_touch_reset();
+    pad = {};
+    theft4_touch_merge(&pad);
+    assert(pad.buttons == 0 && pad.left_trigger == 0);
+    theft4_touch_add_look(.2, -.3);
+    theft4_touch_add_look(.3, -.2);
+    theft4_touch_store({0x1000});
+    pad = {};
+    theft4_touch_merge(&pad);
+    assert(pad.buttons == 0x1000 && pad.rx == 16384 && pad.ry == -16384);
+    pad = {};
+    theft4_touch_merge(&pad);
+    assert(pad.buttons == 0x1000 && pad.rx == 0 && pad.ry == 0);
+    theft4_touch_add_look(1, 1);
+    theft4_touch_cancel_look();
+    pad = {0, 0, 0, 0, 0, 29000, -1200};
+    theft4_touch_merge(&pad);
+    assert(pad.rx == 29000 && pad.ry == -1200);
     puts("touch input merge/release/packet tests passed");
 }

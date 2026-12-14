@@ -26,6 +26,7 @@
 extern int rex_gta4_native_profile_start(void);
 extern int rex_gta4_native_profile_status(void);
 #import "Theft4TouchControls.h"
+#import "Theft4HUDEditor.h"
 #import "Theft4LauncherView.h"
 #ifdef THEFT4_TEXTURE_PREPARATION_PREVIEW
 #import "Theft4TextureSources.h"
@@ -510,7 +511,6 @@ static BOOL Theft4InstallSaveExport(NSURL *selected, NSURL *support, NSURL *docu
     UISwitch *_showFrameTime;
     Theft4FrameTimeView *_frameTimeView;
     NSTimer *_frameTimeTimer;
-    NSLayoutConstraint *_frameTimeTop;
     BOOL _sceneActive;
     BOOL _nativeProfileRequested;
     BOOL _nativeProfileFinished;
@@ -548,6 +548,7 @@ static BOOL Theft4InstallSaveExport(NSURL *selected, NSURL *support, NSURL *docu
     UIDocumentPickerViewController *_saveImportPicker;
     BOOL _saveTransferBusy;
     Theft4TouchControls *_touchControls;
+    Theft4HUDEditor *_hudEditor;
     BOOL _gamePresentation;
     BOOL _launcherDuringGame;
     BOOL _legacyIPadProfile;
@@ -723,6 +724,10 @@ static void bootEvent(void *context, const char *event) {
 #endif
 
 @implementation Theft4ViewController
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscape;
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     [NSNotificationCenter.defaultCenter addObserver:self
@@ -907,6 +912,10 @@ static void bootEvent(void *context, const char *event) {
         [_bringupOverlay.sharpening addTarget:self action:@selector(displaySettingsChanged:)
             forControlEvents:UIControlEventValueChanged];
     }
+    _bringupOverlay.frameLimit.selectedSegmentIndex =
+        [NSUserDefaults.standardUserDefaults integerForKey:@"Theft4FrameLimit"] == 60 ? 1 : 0;
+    [_bringupOverlay.frameLimit addTarget:self action:@selector(displaySettingsChanged:)
+                         forControlEvents:UIControlEventValueChanged];
     if (_bringupOverlay.renderResolution) {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         uint32_t height = theft4_lab_render_height((uint32_t)[defaults integerForKey:@"Theft4LabRenderHeight"]);
@@ -962,6 +971,8 @@ static void bootEvent(void *context, const char *event) {
     if (!theft4_retail_mode() && diagnosticCapture && strcmp(diagnosticCapture, "1") == 0) _performanceCapture.on = YES;
     [_bringupOverlay refreshConfigurationSummary];
     _touchControls = [Theft4TouchControls new];
+    __weak typeof(self) hudOwner = self;
+    _touchControls.editLayout = ^{ [hudOwner openHUDEditor]; };
     _touchControls.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_touchControls];
     [NSLayoutConstraint activateConstraints:@[
@@ -990,16 +1001,18 @@ static void bootEvent(void *context, const char *event) {
     [self.view addSubview:_fpsLabel];
     [NSLayoutConstraint activateConstraints:@[
         [_fpsLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:10],
-        [_fpsLabel.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-10],
+        [_fpsLabel.centerXAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerXAnchor],
         [_fpsLabel.widthAnchor constraintEqualToConstant:92],
         [_fpsLabel.heightAnchor constraintEqualToConstant:32]
     ]];
     _cpuUsageView = [Theft4CPUUsageView new];
     _cpuUsageView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_cpuUsageView];
+    // Leave the edges of the screen available for the touch controls.
+    UILayoutGuide *diagnosticArea = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [_cpuUsageView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:10],
-        [_cpuUsageView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:10],
+        [_cpuUsageView.trailingAnchor constraintEqualToAnchor:diagnosticArea.centerXAnchor constant:-6],
+        [_cpuUsageView.topAnchor constraintEqualToAnchor:diagnosticArea.topAnchor constant:64],
         [_cpuUsageView.widthAnchor constraintEqualToConstant:236],
         [_cpuUsageView.heightAnchor constraintEqualToConstant:194]]];
     __weak Theft4ViewController *cpuController = self;
@@ -1022,9 +1035,9 @@ static void bootEvent(void *context, const char *event) {
         initWithTarget:self action:@selector(markPerformanceScene:)];
     [_frameTimeView addGestureRecognizer:marker];
     [self.view addSubview:_frameTimeView];
-    _frameTimeTop = [_frameTimeView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:52];
-    [NSLayoutConstraint activateConstraints:@[_frameTimeTop,
-        [_frameTimeView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-10],
+    [NSLayoutConstraint activateConstraints:@[
+        [_frameTimeView.topAnchor constraintEqualToAnchor:diagnosticArea.topAnchor constant:64],
+        [_frameTimeView.leadingAnchor constraintEqualToAnchor:diagnosticArea.centerXAnchor constant:6],
         [_frameTimeView.widthAnchor constraintEqualToConstant:244],
         [_frameTimeView.heightAnchor constraintEqualToConstant:126]]];
     NSError *error = nil;
@@ -2040,6 +2053,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         @"Theft4ModelDetail", @"Theft4ReflectionQuality", @"Theft4AntiAliasing"];
     for (NSUInteger i = 0; i < choices.count; ++i)
         [NSUserDefaults.standardUserDefaults setInteger:choices[i].selectedSegmentIndex forKey:keys[i]];
+    [NSUserDefaults.standardUserDefaults setInteger:_bringupOverlay.frameLimit.selectedSegmentIndex == 1 ? 60 : 30
+                                             forKey:@"Theft4FrameLimit"];
     if (_bringupOverlay.renderResolution) {
         [NSUserDefaults.standardUserDefaults setInteger:_bringupOverlay.renderHeight forKey:@"Theft4LabRenderHeight"];
         [NSUserDefaults.standardUserDefaults setBool:_bringupOverlay.fsrUpscaling.on forKey:@"Theft4LabFSREnabled"];
@@ -2055,7 +2070,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _fpsLabel.hidden = !_gamePresentation || _launcherDuringGame || !_showFPS.on;
     [NSUserDefaults.standardUserDefaults setBool:_showFrameTime.on forKey:@"Theft4ShowFrameTime"];
     [self updateFrameTimeHUD];
-    _touchControls.active = _gamePresentation && !_launcherDuringGame && _showControls.on;
+    _touchControls.active = _gamePresentation && !_launcherDuringGame && _showControls.on && !_hudEditor;
     _fpsLastFrames = theft4_frame_counter_published_frames();
     _fpsLastTime = CACurrentMediaTime();
 }
@@ -2512,7 +2527,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)showInGameMenu:(UITapGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateRecognized || !_gamePresentation ||
-        _launcherDuringGame || self.presentedViewController) return;
+        _launcherDuringGame || _hudEditor || self.presentedViewController) return;
     // The recognizer cancels the three touches after recognition; release any
     // virtual buttons that may have been pressed while the tap was forming.
     [_touchControls releaseAllTouches];
@@ -2527,6 +2542,16 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             self->_touchControls.active = self->_sceneActive && self->_showControls.on;
             [self record:self->_showControls.on ? @"ui.touch_controls_shown" : @"ui.touch_controls_hidden"];
         }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Edit HUD Layout" style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) { [self openHUDEditor]; }]];
+    if (_publicationCaptureActive || !_publicationCaptureURL) {
+        NSString *title = _publicationCaptureActive ? @"Save Performance Recording" : @"Record Performance";
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(__unused UIAlertAction *action) {
+                if (self->_publicationCaptureActive) [self stopPublicationCapture];
+                else [self beginPublicationCapture];
+            }]];
+    }
     [menu addAction:[UIAlertAction actionWithTitle:@"Quit Game · Reopen to Main Menu"
         style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
             [self returnToLauncherDuringGame];
@@ -2534,6 +2559,29 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [menu addAction:[UIAlertAction actionWithTitle:@"Resume Game"
         style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (void)openHUDEditor {
+    if (_hudEditor || !_gamePresentation || _launcherDuringGame) return;
+    _touchControls.active = NO;
+    __weak typeof(self) weakSelf = self;
+    _hudEditor = [[Theft4HUDEditor alloc] initWithSettings:_touchControls.hudSettings
+        context:theft4_touch_context() completion:^(Theft4HUDSettings *settings) {
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner) return;
+            Theft4HUDEditor *editor = owner->_hudEditor;
+            if (settings) owner->_touchControls.hudSettings = settings;
+            [editor willMoveToParentViewController:nil];
+            [editor.view removeFromSuperview];
+            [editor removeFromParentViewController];
+            owner->_hudEditor = nil;
+            owner->_touchControls.active = owner->_sceneActive && owner->_showControls.on;
+        }];
+    [self addChildViewController:_hudEditor];
+    _hudEditor.view.frame = self.view.bounds;
+    _hudEditor.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:_hudEditor.view];
+    [_hudEditor didMoveToParentViewController:self];
 }
 
 - (void)returnToLauncherDuringGame {
@@ -2572,7 +2620,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _bringupOverlay.alpha = 0.0;
     [_bringupOverlay setActive:NO];
     _fpsLabel.hidden = !_showFPS.on;
-    _touchControls.active = _sceneActive && _showControls.on;
+    _touchControls.active = _sceneActive && _showControls.on && !_hudEditor;
     [self updateFrameTimeHUD];
     [self record:@"ui.resume_from_launcher"];
 }
@@ -2594,7 +2642,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [_cpuUsageView setMonitoringActive:(_gamePresentation && !_launcherDuringGame && _sceneActive && _showCPUUsage.on)];
     BOOL visible = _gamePresentation && !_launcherDuringGame && _sceneActive && _showFrameTime.on;
     _frameTimeView.hidden = !visible;
-    _frameTimeTop.constant = _showFPS.on ? 52 : 10;
     theft4_frame_time_set_enabled(visible);
     if (!visible) {
         [_frameTimeTimer invalidate];
@@ -3107,6 +3154,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         // Apply the persisted launcher choice before the background runtime
         // reads and validates its native-renderer launch configuration.
         setenv("THEFT4_ANISOTROPY", _anisotropicFiltering.on ? "4x" : "1x", 1);
+        setenv("THEFT4_FRAME_LIMIT", _bringupOverlay.frameLimit.selectedSegmentIndex == 1 ? "60" : "30", 1);
         setenv("THEFT4_MOTION_BLUR", _motionBlur.on ? "1" : "0", 1);
         setenv("THEFT4_DEPTH_OF_FIELD", _depthOfField.on ? "1" : "0", 1);
         const char *shadowPresets[] = {"optimized", "original", "enhanced", "ultra"};
@@ -3164,6 +3212,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [_bringupOverlay retireScene];
         _fsrBoost.enabled = NO;
         _bringupOverlay.renderResolution.enabled = NO;
+        _bringupOverlay.frameLimit.enabled = NO;
         _bringupOverlay.sharpening.enabled = NO;
         _bringupOverlay.customTimeCycle.enabled = NO;
         _bringupOverlay.nativeAspect.enabled = NO;
@@ -3243,7 +3292,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [_bringupOverlay setActive:!_executionAttempted];
     _sceneActive = YES;
     [self updateFrameTimeHUD];
-    _touchControls.active = _gamePresentation && !_launcherDuringGame && _showControls.on;
+    _touchControls.active = _gamePresentation && !_launcherDuringGame && _showControls.on && !_hudEditor;
     [self createCore];
     if (_core) [self accept:theft4_core_activate(_core) operation:@"activate"];
 #ifdef THEFT4_HAS_GTA4_NATIVE_BACKEND
@@ -3331,6 +3380,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
+#ifdef THEFT4_BC_TEXTURE_COMPATIBILITY
+    [Theft4TexturePreparation trimRuntimeUploads];
+#endif
     rex_gta4_light_memory_warning();
     if (_core) [self accept:theft4_core_memory_warning(_core) operation:@"memory_warning"];
     [self refresh];

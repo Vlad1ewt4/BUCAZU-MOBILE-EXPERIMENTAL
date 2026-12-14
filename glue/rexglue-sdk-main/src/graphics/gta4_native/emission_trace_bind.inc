@@ -106,7 +106,7 @@ if (!EmissionTraceConfig().pipeline && EmissionTraceActive(diagnostic_submitted_
         for (uint32_t slot = 0; slot < command.textures.size(); ++slot) {
           if (!(command.used_texture_mask & (1u << slot)) || !command.textures[slot]) continue;
           const auto& texture = *command.textures[slot];
-          dump(fmt::format("-texture{}.bin", slot), texture.payload);
+          dump(fmt::format("-texture{}.bin", slot), texture.Payload());
           REXLOG_INFO("gta4-emission: point=texture signature={:016X} slot={} handle={:08X} generation={} "
                       "hash={:016X} format={} width={} height={} sign={},{},{},{} swizzle={} endian={} "
                       "required={:08X} realized={:08X} failed={:08X}",

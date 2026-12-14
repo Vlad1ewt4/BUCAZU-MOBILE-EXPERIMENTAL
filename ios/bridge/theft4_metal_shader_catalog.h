@@ -43,6 +43,13 @@ struct ShaderMetadata {
   // the full-bank contract; dynamic/unknown reads also use these defaults.
   std::array<uint32_t,3> constant_bytes{4096,3584,1056};
   uint32_t Specialization(uint32_t requested) const { return requested & specialization_mask; }
+
+  // Metal indices are compact by kind and rank, but the manifest may list
+  // bindings in any order. PlanAdapter appends textures in manifest order.
+  std::array<uint8_t,4> texture_bases_plus_one{};
+  std::array<uint8_t,31> texture_positions{};
+  uint8_t texture_count=0;
+  int TexturePosition(uint32_t slot,FetchKind kind) const noexcept;
 };
 class ShaderCatalog {
  public:

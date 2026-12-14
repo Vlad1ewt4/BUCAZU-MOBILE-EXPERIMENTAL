@@ -53,7 +53,7 @@ struct Encoder {
     if(auto it=indices.find(source.get());it!=indices.end())return it->second;
     const auto i=blobs.size();indices.emplace(source.get(),i);
     blobs.push_back({{"generation",source->generation},{"conversion",source->conversion},
-        {"bytes",json::binary(source->value)}});return i;
+        {"bytes",json::binary(source->Data())}});return i;
   }
   json BufferValue(const Buffer& b) {
     return b.source ? json{{"source",Source(b.source)},{"offset",b.offset},{"length",b.length}} : json(nullptr);
@@ -145,35 +145,50 @@ bool ValidateSampler(const Sampler& s,std::string& error) {
   error.clear();return true;
 }
 bool ValidateImage(const Image& i,std::string& error) {
-  if(!i.source||!i.source->generation||i.source->value.empty()||i.source->value.size()>kBlobLimit||
+  const size_t payload_size=i.source?i.source->Data().size():0;
+  if(!payload_size||payload_size>kBlobLimit||!i.source->generation||
      !Enum(i.format)||i.format==Format::Invalid||!Enum(i.kind)||!i.width||!i.height||
      !i.depth||!i.layers||!i.levels||i.width>16384||i.height>16384||i.depth>2048||i.layers>2048||
      i.levels>15||i.mips.empty()||i.mips.size()>2048)return Error(error,"Invalid game sampled image");
   for(auto swizzle:i.swizzle)if(!Enum(swizzle))return Error(error,"Invalid game image swizzle");
   for(const auto& m:i.mips)if(m.level>=i.levels||!m.width||!m.height||!m.depth||!m.row_bytes||
-     !m.image_bytes||m.offset>i.source->value.size()||!m.size||m.size>i.source->value.size()-m.offset)
+     !m.image_bytes||m.offset>payload_size||!m.size||m.size>payload_size-m.offset)
     return Error(error,"Invalid game image mip payload");
   error.clear();return true;
 }
+// The restart sentinel is the largest unsigned index. The minimum is
+// therefore also the non-restart minimum unless *all* indices are markers.
+// Specialize the width outside the loop and expose three independent
+// reductions to the ARM64 vectorizer, including on unaligned byte storage.
+template<class Index>
+static IndexRange ScanIndices(const uint8_t* data, uint32_t count) {
+  constexpr auto marker=std::numeric_limits<Index>::max();
+  Index minimum=marker,maximum=0,ordinary_maximum=0;
+  for(size_t i=0;i<count;++i) {
+    Index value;
+    std::memcpy(&value,data+i*sizeof(Index),sizeof(Index));
+    minimum=std::min(minimum,value);
+    maximum=std::max(maximum,value);
+    ordinary_maximum=std::max(ordinary_maximum,value==marker?Index{0}:value);
+  }
+  IndexRange range;
+  range.minimum=minimum;
+  range.maximum=maximum;
+  range.has_restart=maximum==marker;
+  range.has_non_restart=minimum!=marker;
+  if(range.has_non_restart) {
+    range.minimum_without_restart=minimum;
+    range.maximum_without_restart=ordinary_maximum;
+  }
+  return range;
+}
+
 bool AnalyzeIndices(const Buffer& buffer,uint32_t count,uint32_t index_bytes,IndexRange& result,std::string& error) {
   if(!count||(index_bytes!=2&&index_bytes!=4)||!View(buffer,uint64_t(count)*index_bytes)||buffer.offset%index_bytes)
     return Error(error,"Invalid game index view");
-  IndexRange range;
   const auto* data=buffer.source->value.data()+buffer.offset;
-  const uint32_t marker=index_bytes==2?UINT16_MAX:UINT32_MAX;
-  for(uint32_t i=0;i<count;++i) {
-    uint32_t index;
-    if(index_bytes==2){uint16_t v;memcpy(&v,data+size_t(i)*2,2);index=v;}
-    else memcpy(&index,data+size_t(i)*4,4);
-    range.minimum=std::min(range.minimum,index);range.maximum=std::max(range.maximum,index);
-    if(index==marker)range.has_restart=true;
-    else {
-      range.has_non_restart=true;
-      range.minimum_without_restart=std::min(range.minimum_without_restart,index);
-      range.maximum_without_restart=std::max(range.maximum_without_restart,index);
-    }
-  }
-  result=range;error.clear();return true;
+  result=index_bytes==2?ScanIndices<uint16_t>(data,count):ScanIndices<uint32_t>(data,count);
+  error.clear();return true;
 }
 struct IndexRangeCache::Impl {
   struct Key {
@@ -345,9 +360,10 @@ bool Validate(const Capture& capture, std::string& error,DrawValidationIssue* is
   size_t total=0;
   const auto add=[&](const std::shared_ptr<const Bytes>& b) {
     if(!b)return true;
-    if(!b->generation||b->value.empty()||b->value.size()>kBlobLimit)return false;
+    const size_t payload_size=b->Data().size();
+    if(!b->generation||!payload_size||payload_size>kBlobLimit)return false;
     if(std::find(sources.begin(),sources.begin()+source_count,b.get())==sources.begin()+source_count) {
-      sources[source_count++]=b.get();total+=b->value.size();
+      sources[source_count++]=b.get();total+=payload_size;
     }
     return total<=kFileLimit;
   };

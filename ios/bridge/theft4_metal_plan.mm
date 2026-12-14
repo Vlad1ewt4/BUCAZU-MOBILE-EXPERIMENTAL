@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <new>
 
 namespace theft4::metal {
 namespace {
@@ -138,7 +139,7 @@ void PlanAdapter::FlushPipelineCache() {
 bool PlanAdapter::Open(const std::string& libraries,std::string& error) {
   if(!shaders_.Open(libraries,error))return false;
   EndUploadBatch();
-  consecutive_pipeline_.reset();consecutive_source_={};consecutive_primitive_=render::Primitive::Count;
+  last_hot_=nullptr;pipeline_memo_.Clear();sampler_memo_.Clear();
   consecutive_vertex_metadata_=nullptr;consecutive_fragment_metadata_=nullptr;
   pipelines_.clear();render_pipelines_.clear();prepared_.clear();images_.clear();
   if(!pipeline_cache_directory_.empty())try {
@@ -227,9 +228,24 @@ std::shared_ptr<const Pipeline> PlanAdapter::PipelineFor(const render::Pipeline&
   // Exact source equality covers all shader, specialization, vertex, attachment,
   // blend and depth/stencil fields. Hits borrow the last realized object before
   // metadata lookup or canonical-key preparation; Open invalidates the owner.
-  if(consecutive_pipeline_&&primitive==consecutive_primitive_&&source==consecutive_source_) {
-    error.clear();return consecutive_pipeline_;
-  }
+  const auto matches=[&](const HotPipeline& entry) {
+    return entry.pipeline&&entry.primitive==primitive&&entry.source==source;
+  };
+  const auto reuse=[&](HotPipeline* entry) {
+    last_hot_=entry;
+    consecutive_vertex_metadata_=entry->vertex;
+    consecutive_fragment_metadata_=entry->fragment;
+    error.clear();
+    return entry->pipeline;
+  };
+  if(last_hot_&&matches(*last_hot_))return reuse(last_hot_);
+  const uint64_t hash=HotMemoMix(p.vertex.hash^std::rotl(p.fragment.hash,23)^uint64_t(primitive))^
+      HotMemoMix((uint64_t(p.vertex.specialization)<<32)|p.fragment.specialization)^
+      HotMemoMix((uint64_t(p.attributes.size())<<32)|(uint64_t(p.samples)<<16)|
+                 (uint64_t(p.vertex.variant)<<8)|(uint64_t(p.fragment.variant)<<4)|
+                 (uint64_t(p.depth_test)<<3)|(uint64_t(p.depth_write)<<2)|
+                 (uint64_t(p.stencil_test)<<1)|uint64_t(p.negative_one_to_one));
+  if(auto* hit=pipeline_memo_.Find(hash,matches))return reuse(hit);
   if(p.vertex.variant>1||p.fragment.variant>1){error="Game shader override has not been lowered into the Metal catalog";return {};}
   const uint32_t required=p.samples==32 ? UINT32_MAX : (1u<<p.samples)-1;
   if((p.sample_mask&required)!=required){error="This game draw requires pipeline sample-mask shader lowering";return {};}
@@ -237,8 +253,14 @@ std::shared_ptr<const Pipeline> PlanAdapter::PipelineFor(const render::Pipeline&
   const auto* ps_meta=p.fragment.hash ? shaders_.Metadata({p.fragment.hash,p.fragment.variant==1},Stage::Fragment) : nullptr;
   if(!vs_meta||(p.fragment.hash&&!ps_meta)){error="Captured game shader is absent from the offline Metal catalog";return {};}
   const auto remember=[&](std::shared_ptr<const Pipeline> result) {
-    if(result){consecutive_source_=source;consecutive_primitive_=primitive;consecutive_pipeline_=result;
-      consecutive_vertex_metadata_=vs_meta;consecutive_fragment_metadata_=ps_meta;}
+    if(result) {
+      last_hot_=nullptr;
+      last_hot_=pipeline_memo_.Store(hash,[&](HotPipeline& entry) {
+        entry.source=source;entry.primitive=primitive;entry.pipeline=result;
+        entry.vertex=vs_meta;entry.fragment=ps_meta;
+      });
+      consecutive_vertex_metadata_=vs_meta;consecutive_fragment_metadata_=ps_meta;
+    }
     return result;
   };
   const auto vs_specialization=vs_meta->Specialization(p.vertex.specialization);
@@ -312,6 +334,20 @@ BufferView PlanAdapter::UploadedViewFor(const std::shared_ptr<const render::Byte
 BufferView PlanAdapter::BufferFor(const render::Buffer& b,std::string& error) {
   if(!b.source)return {};
   if(b.offset>b.source->value.size()||b.length>b.source->value.size()-b.offset){error="Invalid buffer source range";return {};}
+  // A capture with one private owner can stream its validated range straight
+  // into the frame lease. Reusable meshes, unaligned subviews and standalone
+  // draws stay in the immutable resource cache. Only copy bytes, never lend
+  // the CPU source to Metal based on use_count().
+  if(frame_upload_batch_&&b.source->generation&&b.length&&b.length<=64*1024&&
+     !(b.offset%4)&&b.source.use_count()==1) {
+    const auto payload=std::span<const uint8_t>(b.source->value).subspan(b.offset,b.length);
+    auto transient=frame_upload_batch_->TryUpload(payload);
+    if(transient.buffer) {
+      if(diagnostics_){++transient_uploads_;transient_bytes_+=payload.size();}
+      error.clear();return transient;
+    }
+    if(diagnostics_)++transient_fallbacks_;
+  }
   auto view=UploadedViewFor(b.source,false,error);
   if(!view.buffer)return {};
   view.offset+=NSUInteger(b.offset);view.length=NSUInteger(b.length);return view;
@@ -330,14 +366,27 @@ id<MTLTexture> PlanAdapter::ImageFor(const render::Image& image,std::string& err
   d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead;
   const auto swizzle=[](render::Swizzle s){return MTLTextureSwizzle(s);};
   d.swizzle=MTLTextureSwizzleChannelsMake(swizzle(image.swizzle[0]),swizzle(image.swizzle[1]),swizzle(image.swizzle[2]),swizzle(image.swizzle[3]));
-  std::vector<TextureUpload> uploads;uploads.reserve(image.mips.size());
+  // A single texture slice fits here, including its full mip chain on iPhone.
+  // Larger cube and array uploads keep the dynamically sized path.
+  std::array<TextureUpload,16> inline_uploads;
+  std::vector<TextureUpload> overflow_uploads;
+  std::span<TextureUpload> uploads;
+  if(image.mips.size()<=inline_uploads.size()) {
+    uploads=std::span(inline_uploads).first(image.mips.size());
+  } else {
+    overflow_uploads.resize(image.mips.size());
+    uploads=overflow_uploads;
+  }
   // The neutral capture records a plane pitch for every image kind. Metal
   // uses bytesPerImage only for volumes; 2D, array and cube slices are already
   // selected by their upload offset and slice number.
-  for(const auto& m:image.mips)uploads.push_back({m.level,m.slice,m.width,m.height,m.depth,
+  for(size_t i=0;i<uploads.size();++i) {
+    const auto& m=image.mips[i];
+    uploads[i]={m.level,m.slice,m.width,m.height,m.depth,
       NSUInteger(m.row_bytes),image.kind==render::ImageKind::Texture3D ? NSUInteger(m.image_bytes) : 0,
-      size_t(m.offset),size_t(m.size)});
-  return resources_.Texture(Version(image.source),d,image.source->value,uploads,error);
+      size_t(m.offset),size_t(m.size)};
+  }
+  return resources_.Texture(Version(image.source),d,image.source->Data(),uploads,error);
 }
 id<MTLTexture> PlanAdapter::ImageFor(const std::shared_ptr<const render::Image>& image,std::string& error) {
   if(!image||!image->source){error="Missing immutable sampled image owner";return nil;}
@@ -345,7 +394,7 @@ id<MTLTexture> PlanAdapter::ImageFor(const std::shared_ptr<const render::Image>&
       !i->second.owner.owner_before(image)&&!image.owner_before(i->second.owner)) {
     const auto& e=i->second;const auto& d=e.description;
     if(e.source.owner_before(image->source)||image->source.owner_before(e.source)||
-       e.generation!=image->source->generation||e.conversion!=image->source->conversion||e.bytes!=image->source->value.size()||
+       e.generation!=image->source->generation||e.conversion!=image->source->conversion||e.bytes!=image->source->Data().size()||
        d.format!=image->format||d.kind!=image->kind||d.width!=image->width||d.height!=image->height||
        d.depth!=image->depth||d.layers!=image->layers||d.levels!=image->levels||d.swizzle!=image->swizzle||d.mips!=image->mips) {
       error="Metal image owner changed upload/format identity";return nil;
@@ -354,8 +403,23 @@ id<MTLTexture> PlanAdapter::ImageFor(const std::shared_ptr<const render::Image>&
   }
   auto texture=ImageFor(*image,error);if(!texture)return nil;
   ImageEntry entry;entry.owner=image;entry.source=image->source;entry.description=*image;entry.description.source.reset();
-  entry.generation=image->source->generation;entry.conversion=image->source->conversion;entry.bytes=image->source->value.size();entry.texture=texture;
+  entry.generation=image->source->generation;entry.conversion=image->source->conversion;entry.bytes=image->source->Data().size();entry.texture=texture;
   images_.insert_or_assign(image.get(),std::move(entry));return texture;
+}
+id<MTLSamplerState> PlanAdapter::SamplerForOwner(
+    const std::shared_ptr<const render::Sampler>& owner,std::string& error) {
+  const auto hash=HotMemoMix(reinterpret_cast<uintptr_t>(owner.get())>>4);
+  if(auto* hit=sampler_memo_.Find(hash,[&](const HotSampler& entry) {
+    return entry.identity==owner.get()&&!entry.owner.owner_before(owner)&&!owner.owner_before(entry.owner);
+  })) {
+    error.clear();
+    return hit->sampler;
+  }
+  auto sampler=SamplerFor(*owner,error);
+  if(sampler)sampler_memo_.Store(hash,[&](HotSampler& entry) {
+    entry.identity=owner.get();entry.owner=owner;entry.sampler=sampler;
+  });
+  return sampler;
 }
 id<MTLSamplerState> PlanAdapter::SamplerFor(const render::Sampler& s,std::string& error) {
   if(auto it=samplers_.find(s);it!=samplers_.end()){error.clear();return it->second;}
@@ -431,7 +495,9 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
     if(!required)continue;
     result.constants[i]=ConstantFor(source.constants[i],error);if(!result.constants[i].buffer)return false;
   }
-  for(size_t i=0;i<kGameVertexStreamCount;++i)if(result.pipeline->vertex_streams&(1u<<i)) {
+  static_assert(kGameVertexStreamCount<32);
+  for(auto streams=result.pipeline->vertex_streams&((1u<<kGameVertexStreamCount)-1);streams;streams&=streams-1) {
+    const size_t i=std::countr_zero(streams);
     result.vertices[i]=BufferFor(source.vertices[i],error);if(!result.vertices[i].buffer)return false;
   }
   if(source.index_count) {
@@ -452,7 +518,11 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
   // second time to copy them. Static image declarations were already admitted;
   // GPU-produced bindings keep typed placeholders until ordered replacement.
   if(!vm||(source.pipeline.fragment.hash&&!pm))return Error(error,"Missing admitted game shader interface");
-  if(!vm->bindings.empty()||(pm&&!pm->bindings.empty())) {
+  const bool reuse_bindings=admitted_resources&&upload_batch_active_;
+  if(reuse_bindings&&binding_key_.Matches(vm,pm,source.fetches)) {
+    result.textures=static_textures_;
+    result.samplers=static_samplers_;
+  } else if(!vm->bindings.empty()||(pm&&!pm->bindings.empty())) {
     result.textures.reserve(std::popcount(result.pipeline->vertex.textures)+std::popcount(result.pipeline->fragment.textures));
     result.samplers.reserve(std::popcount(result.pipeline->vertex.samplers)+std::popcount(result.pipeline->fragment.samplers));
     // The worker-owned image/sampler caches and dummy_images_ retain these
@@ -472,7 +542,10 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
             images[slot]=admitted_resources?AdmittedImageFor(fetch.image,error):ImageFor(fetch.image,error);
             if(!images[slot])return false;
           }
-          if(fetch.sampler){samplers[slot]=SamplerFor(*fetch.sampler,error);if(!samplers[slot])return false;}
+          if(fetch.sampler) {
+            samplers[slot]=admitted_resources?SamplerForOwner(fetch.sampler,error):SamplerFor(*fetch.sampler,error);
+            if(!samplers[slot])return false;
+          }
           initialized|=1u<<slot;
         }
         if(binding.kind==FetchKind::Sampler) {
@@ -488,6 +561,17 @@ bool PlanAdapter::PrepareValidated(const render::Capture& capture,uint64_t maxim
       return true;
     };
     if(!bind(vm)||(source.pipeline.fragment.hash&&!bind(pm)))return false;
+    if(reuse_bindings) {
+      binding_key_.Clear();
+      try {
+        static_textures_=result.textures;
+        static_samplers_=result.samplers;
+        binding_key_.Remember(vm,pm,initialized,source.fetches);
+      } catch(const std::bad_alloc&) {
+        static_textures_.clear();
+        static_samplers_.clear();
+      }
+    }
   }
   const auto& v=source.viewport;result.viewport={v[0],v[1],v[2],v[3],v[4],v[5]};
   const auto& s=source.scissor;result.scissor={s[0],s[1],s[2],s[3]};
@@ -515,6 +599,43 @@ size_t PlanAdapter::RetireResources(bool bounded) {
   SweepCacheBuckets(images_,image_bucket_,bounded?size_t(256):budget,[](const auto& entry){return entry.second.owner.expired();});
   return resources_.SweepRetired(bounded);
 }
+// The frame already proved these fetches have no static image and supplied
+// a sampler. Patch only the current private draw. Any failure discards the
+// entire draw before encoding. Public BindProduced remains transactional.
+bool PlanAdapter::PatchPreparedTexture(uint32_t slot,id<MTLTexture> texture,
+                                       Draw& draw,std::string& error) {
+  const auto* vertex=consecutive_vertex_metadata_;
+  const auto* fragment=consecutive_fragment_metadata_;
+  if(!vertex||!texture||slot>=produced_patches_.size())
+    return Error(error,"Invalid prepared Metal texture replacement");
+  if(draw.textures.size()!=size_t(vertex->texture_count)+(fragment?fragment->texture_count:0u))
+    return Error(error,"Unexpected prepared Metal texture count");
+  auto& patch=produced_patches_[slot];
+  // Adjacent lights often sample the same depth and G-buffer views. Check
+  // both shader stages and the exact view before bypassing Metal queries.
+  if(patch.texture==texture&&patch.vertex==vertex&&patch.fragment==fragment) {
+    if(patch.v>=0)draw.textures[size_t(patch.v)].texture=texture;
+    if(patch.f>=0)draw.textures[size_t(patch.f)].texture=texture;
+    return true;
+  }
+  if(texture.sampleCount!=1)return Error(error,"Invalid prepared Metal texture replacement");
+  FetchKind kind;
+  switch(texture.textureType) {
+    case MTLTextureType2D:kind=FetchKind::Texture2D;break;
+    case MTLTextureType2DArray:kind=FetchKind::Texture2DArray;break;
+    case MTLTextureType3D:kind=FetchKind::Texture3D;break;
+    case MTLTextureTypeCube:kind=FetchKind::TextureCube;break;
+    default:return Error(error,"Unsupported produced Metal texture type");
+  }
+  const auto v=vertex->TexturePosition(slot,kind);
+  const auto f=fragment?fragment->TexturePosition(slot,kind):-1;
+  if(v<0&&f<0)return Error(error,"GPU-produced texture has no matching shader fetch kind");
+  patch={texture,vertex,fragment,int(v),f<0?-1:int(vertex->texture_count)+int(f)};
+  if(patch.v>=0)draw.textures[size_t(patch.v)].texture=texture;
+  if(patch.f>=0)draw.textures[size_t(patch.f)].texture=texture;
+  return true;
+}
+
 bool PlanAdapter::BindProduced(const render::Capture& capture,
     const std::array<id<MTLTexture>,26>& produced,Draw& draw,std::string& error) const {
   uint32_t matched=0,requested=0;

@@ -3,6 +3,8 @@
 #include "theft4_metal_resources.h"
 #include "theft4_metal_shader_store.h"
 #include "theft4_vector_storage_pool.h"
+#include "theft4_hot_memo.h"
+#include "theft4_p36_fetch_key.h"
 #include <map>
 #include <nlohmann/json_fwd.hpp>
 #include <unordered_map>
@@ -33,12 +35,20 @@ class PlanAdapter {
   size_t SamplerCount() const { return samplers_.size(); }
   ResourceCacheStats ResourceStats() const {
     auto stats=resources_.Stats();stats.prepared_view_hits=prepared_view_hits_;
-    stats.prepared_view_misses=prepared_view_misses_;return stats;
+    stats.prepared_view_misses=prepared_view_misses_;
+    stats.transient_geometry_uploads=transient_uploads_;
+    stats.transient_geometry_bytes=transient_bytes_;
+    stats.transient_geometry_fallbacks=transient_fallbacks_;
+    return stats;
   }
   size_t RetireResources(bool bounded=false);
   static MTLPixelFormat PixelFormat(render::Format format);
   void BeginUploadBatch() { EndUploadBatch();resources_.BeginUploadBatch();upload_batch_active_=true; }
   void EndUploadBatch() {
+    binding_key_.Clear();
+    for(auto& patch:produced_patches_)patch={};
+    static_textures_.clear();
+    static_samplers_.clear();
     for(size_t i=0;i<buffer_view_count_;++i)buffer_views_[buffer_view_slots_[i]]={};
     buffer_view_count_=0;upload_batch_active_=false;
     for(size_t i=0;i<image_view_count_;++i)image_views_[image_view_slots_[i]]={};
@@ -63,9 +73,21 @@ class PlanAdapter {
   // storage cleanup; public Prepare uses a transaction-local destination.
   bool PrepareValidated(const render::Capture&,uint64_t maximum_vertex,bool index_has_restart,Draw&,std::string& error,
                         bool admitted_resources=false);
+  // Only for the fresh unencoded draw immediately returned by PrepareValidated.
+  bool PatchPreparedTexture(uint32_t slot,id<MTLTexture> texture,Draw&,std::string& error);
+  // Reuse shader destinations, never a previous draw. Hold the exact sampled
+  // Metal object through the batch so pointer recycling cannot produce a hit.
+  struct ProducedPatch {
+    id<MTLTexture> texture=nil;
+    const ShaderMetadata* vertex=nullptr;
+    const ShaderMetadata* fragment=nullptr;
+    int v=-1,f=-1;
+  };
+  std::array<ProducedPatch,render::kFetchCount> produced_patches_{};
   void AcquireDrawBindings(Draw&);
   void RecycleDrawStorage(Draw& draw) noexcept;
   const bool diagnostics_;
+  uint64_t transient_uploads_=0,transient_bytes_=0,transient_fallbacks_=0;
   theft4::VectorStoragePool<TextureBinding,SamplerBinding> binding_storage_;
   std::string pipeline_cache_directory_;
   bool pipeline_cache_dirty_=false;
@@ -109,9 +131,28 @@ class PlanAdapter {
   // Key omits only the separate depth/stencil test object. Attachment formats,
   // shader specializations, vertex ABI, blending and MSAA remain exact.
   decltype(pipelines_) render_pipelines_;
-  render::Pipeline consecutive_source_;
-  render::Primitive consecutive_primitive_=render::Primitive::Count;
-  std::shared_ptr<const Pipeline> consecutive_pipeline_;
+  // Only worker-owned caches. A hash is a hint, never pipeline identity.
+  struct HotPipeline {
+    render::Pipeline source;
+    render::Primitive primitive=render::Primitive::Count;
+    std::shared_ptr<const Pipeline> pipeline;
+    const ShaderMetadata* vertex=nullptr;
+    const ShaderMetadata* fragment=nullptr;
+  };
+  theft4::HotMemo<HotPipeline,128,4> pipeline_memo_;
+  HotPipeline* last_hot_=nullptr;
+  struct HotSampler {
+    const render::Sampler* identity=nullptr;
+    std::weak_ptr<const render::Sampler> owner;
+    id<MTLSamplerState> sampler=nil;
+  };
+  theft4::HotMemo<HotSampler,128,4> sampler_memo_;
+  id<MTLSamplerState> SamplerForOwner(const std::shared_ptr<const render::Sampler>&,std::string&);
+  // Only unpatched bindings may cross draws. GPU-produced views are
+  // resolved in command order into each draw's own copy.
+  theft4::p36::FetchKey<render::Image,render::Sampler,render::kFetchCount> binding_key_;
+  std::vector<TextureBinding> static_textures_;
+  std::vector<SamplerBinding> static_samplers_;
   // Borrowed from the worker-owned catalog. PipelineFor resolves these with
   // the exact shader keys, and Open invalidates them before any new draws.
   const ShaderMetadata* consecutive_vertex_metadata_=nullptr;

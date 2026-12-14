@@ -154,6 +154,53 @@ static void Differential() {
   assert(!system.PrepareConvertedVertexPayload(&resource,invalid,0,&recipe));
   std::cout<<"live converter/cache differential: passed (5000 randomized layouts, 15000 suffix comparisons)\n";
 }
+static void PackedGeometryDifferential() {
+  std::mt19937 rng(81281);
+  for(uint32_t stride:{8,12,16,24,32,48,64}) {
+    NativeMetalVertexConversionPlan plan;
+    plan.stride=stride;
+    // The color swap moves DEC3N bits. A later halfword write must replace
+    // the original source bytes, not swap the output of the preceding write.
+    plan.writes[plan.count++]={0,0,2};
+    plan.writes[plan.count++]={1,0,3};
+    plan.writes[plan.count++]={4,2,1};
+    plan.writes[plan.count++]={4,0,2};
+    plan.writes[plan.count++]={6,1,1};
+    NativeMetalVertexConversion recipe{plan,1};
+    const auto& shuffle=recipe.shuffle;
+    assert(shuffle.period&&shuffle.period%stride==0&&shuffle.period%16==0);
+    for(uint32_t offset:{0,4,7})for(size_t tail=0;tail<shuffle.period;++tail) {
+      const size_t size=offset+shuffle.period*20+tail;
+      std::vector<uint8_t> input(size),expected(size),output(size);
+      for(auto& value:input)value=uint8_t(rng());
+      auto a=ConvertNativeMetalVertexPayload(expected.data(),input.data(),size,plan,offset);
+      auto b=ConvertNativeMetalVertexPayload(output.data(),input.data(),size,plan,offset,&shuffle);
+      assert(output==expected&&a.components_16==b.components_16&&a.dec3n==b.dec3n&&a.color_uint==b.color_uint);
+      if(offset%4)continue;
+      for(size_t i=0;i<shuffle.period;++i) {
+        const auto value=input[offset+(i/16)*16+shuffle.select[i]];
+        assert(((value&shuffle.keep[i])|shuffle.set[i])==expected[offset+i]);
+      }
+    }
+  }
+  NativeMetalVertexConversionPlan cross;
+  cross.stride=32;cross.count=1;cross.writes[0]={14,0,3};
+  assert(!BuildNativeMetalVertexShuffle(cross).period);
+  cross.writes[0]={15,2,1};
+  assert(!BuildNativeMetalVertexShuffle(cross).period);
+  for(bool wide:{false,true})for(size_t size=0;size<82;++size) {
+    std::vector<uint8_t> bytes(size),out(size);
+    for(auto& value:bytes)value=uint8_t(rng());
+    if(wide)for(size_t i=0;i<std::min(size,size_t(32));i+=4)bytes[i]=0;
+    CopyGuestIndicesToHost(out.data(),bytes.data(),size,wide);
+    const size_t width=wide?4:2;
+    for(size_t i=0;i+width<=size;i+=width) {
+      std::reverse(bytes.begin()+i,bytes.begin()+i+width);
+      if(wide)bytes[i+3]=0; // fixture mask is 0x00ffffff
+    }
+    assert(out==bytes);
+  }
+}
 static void RecipeDifferential() {
   std::mt19937 rng(917381);
   constexpr std::array<uint32_t,13> types{0x2C2359,0x1A235A,0x2C235F,0x1A2360,
@@ -175,7 +222,8 @@ static void RecipeDifferential() {
       const uint32_t offset=size?rng()%size:0;
       const uint32_t canonical=plan->Offset(offset);
       const auto expected=ConvertGuestVertexPayload(reference.data(),source.data(),size,declaration,shader,stream,canonical,stride);
-      const auto result=ConvertNativeMetalVertexPayload(actual.data(),source.data(),size,*plan,canonical);
+      const auto shuffle=BuildNativeMetalVertexShuffle(*plan);
+      const auto result=ConvertNativeMetalVertexPayload(actual.data(),source.data(),size,*plan,canonical,&shuffle);
       assert(reference==actual);
       assert(result.components_16==expected.components_16&&result.dec3n==expected.dec3n&&result.color_uint==expected.color_uint);
       (plan->whole_records&&!(plan->stride%4)&&!(canonical%4)?tiled:fallback)++;
@@ -190,6 +238,7 @@ static void RecipeBenchmark() {
         {0,20,packed?0x1A2187u:0x2C83A4u,3,1},{0,24,packed?0x2C235Fu:0x2C23A5u,3,2}}};
     Shader shader{{{0,Numeric::kFloat},{4,Numeric::kFloat},{5,Numeric::kFloat},{6,Numeric::kFloat}}};
     auto plan=Plan(declaration,shader,0,32);assert(plan);
+    const auto shuffle=BuildNativeMetalVertexShuffle(*plan);
     constexpr size_t bytes=512*1024,sources=128;
     std::vector<uint8_t> source(bytes),output(bytes);for(size_t i=0;i<bytes;++i)source[i]=uint8_t(i*13);
     std::array<std::vector<double>,2> times;uint64_t checksum=0;
@@ -197,7 +246,7 @@ static void RecipeBenchmark() {
       const size_t mode=(trial+order)%2;
       const auto began=std::chrono::steady_clock::now();
       for(size_t mesh=0;mesh<sources;++mesh) {
-        if(mode)ConvertNativeMetalVertexPayload(output.data(),source.data(),bytes,*plan,0);
+        if(mode)ConvertNativeMetalVertexPayload(output.data(),source.data(),bytes,*plan,0,&shuffle);
         else ConvertGuestVertexPayload(output.data(),source.data(),bytes,declaration,shader,0,0,32);
         checksum+=output[mesh*32];
       }
@@ -396,5 +445,5 @@ static void GeometryPublicationBenchmark(bool reverse=false) {
   };
   const auto first=run(reverse);const auto second=run(!reverse);assert(first==second);
 }
-int main(int argc,char** argv){Differential();RecipeDifferential();RecipeBenchmark();SharedOwnership();Benchmark();
+int main(int argc,char** argv){Differential();PackedGeometryDifferential();RecipeDifferential();RecipeBenchmark();SharedOwnership();Benchmark();
   GeometryPublicationBenchmark(argc>1&&std::strcmp(argv[1],"--reverse-publication")==0);}

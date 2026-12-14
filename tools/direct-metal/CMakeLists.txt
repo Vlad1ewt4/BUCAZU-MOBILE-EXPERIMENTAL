@@ -30,6 +30,7 @@ target_link_libraries(metal_shader_export PRIVATE spirv-cross-msl spirv-cross-gl
   spirv-cross-core libzstd_static)
 add_executable(metal_host_shader_export host_shader_export.cpp)
 target_include_directories(metal_host_shader_export PRIVATE "${ROOT}/thirdparty/json/include"
+  "${ROOT}/ios/bridge"
   "${ROOT}/glue/rexglue-sdk-main/src/graphics/gta4_native")
 target_link_libraries(metal_host_shader_export PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
 add_executable(metal_descriptor_contract_test descriptor_contract_test.cpp shader_descriptor_contract.cpp

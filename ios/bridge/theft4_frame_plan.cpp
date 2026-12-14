@@ -12,49 +12,117 @@ namespace {
 const Surface* LookupSurface(const FramePlan& f,const FrameSurfaceIndex* index,SurfaceKey key) {
   return index?index->Find(key):FindSurface(f,key);
 }
-template<class PendingMap> void AttachmentStores(const FramePlan& f,PendingMap& pending,
+template<class OverwriteMap> void AnalyzeAttachmentLifetimes(const FramePlan& f,OverwriteMap& overwritten,
     std::span<const uint8_t> overwritten_loads,std::vector<uint8_t>& masks,
-    const FrameSurfaceIndex* index=nullptr) {
+    const FrameSurfaceIndex* index=nullptr,std::vector<uint8_t>* dead_color_copies=nullptr,
+    std::vector<uint8_t>* resolve_only=nullptr,FrameAttachmentAnalysis* analysis=nullptr) {
   masks.assign(f.commands.size(),0);
+  if(analysis)analysis->actions.assign(f.commands.size(),FrameAttachmentAnalysis::Actions{});
+  if(dead_color_copies)dead_color_copies->assign(f.commands.size(),0);
+  if(resolve_only)resolve_only->assign(f.commands.size(),0);
   const auto read=[&](const SampledSurfaceView& view){
-    auto found=pending.find(view.surface);if(found==pending.end())return;
-    std::erase_if(found->second,[&](const auto& entry){return SampledViewContains(view,entry.first);});
+    auto found=overwritten.find(view.surface);if(found==overwritten.end())return;
+    std::erase_if(found->second,[&](const auto& entry){return SampledViewContains(view,entry);});
+    if(found->second.empty())overwritten.erase(found);
   };
-  const auto overwrite=[&](SurfaceView view){
-    auto found=pending.find(view.surface);if(found==pending.end())return;
-    auto prior=found->second.find(view);if(prior==found->second.end())return;
-    masks[prior->second.command]|=uint8_t(1u<<prior->second.slot);found->second.erase(prior);
+  const auto overwrite=[&](SurfaceView view){overwritten[view.surface].insert(view);};
+  const auto later_overwrite=[&](SurfaceView view){
+    const auto found=overwritten.find(view.surface);
+    return found!=overwritten.end()&&found->second.contains(view);
   };
-  for(size_t n=0;n<f.commands.size();++n){
+  // All final contents may be observed by a later batch. Work backwards so
+  // a copy or resolve we eliminate never keeps its own source alive.
+  for(size_t n=f.commands.size();n-- > 0;){
     if(const auto* copy=std::get_if<ImageCopy>(&f.commands[n])){
-      read(copy->source);
-      if(copy->combined_depth_stencil){auto source=copy->source;source.aspect=Aspect::Stencil;read(source);}
       const auto* target=LookupSurface(f,index,copy->destination.surface);
       const bool full=target&&copy->destination_origin==std::array<uint32_t,2>{0,0}&&
         copy->extent==std::array<uint32_t,2>{std::max(1u,target->width>>copy->destination.level),std::max(1u,target->height>>copy->destination.level)};
+      if(dead_color_copies&&full&&!copy->combined_depth_stencil&&copy->destination.aspect==Aspect::Color&&
+         later_overwrite(copy->destination)) {
+        (*dead_color_copies)[n]=1;
+        continue;
+      }
+      if(analysis&&full&&copy->destination.aspect==Aspect::Depth&&later_overwrite(copy->destination)) {
+        auto stencil=copy->destination;stencil.aspect=Aspect::Stencil;
+        if(!copy->combined_depth_stencil||later_overwrite(stencil)) {
+          analysis->actions[n].skip_depth_copy=true;
+          continue;
+        }
+      }
       if(full)overwrite(copy->destination);else read(copy->destination);
       if(copy->combined_depth_stencil){auto destination=copy->destination;destination.aspect=Aspect::Stencil;if(full)overwrite(destination);else read(destination);}
+      read(copy->source);
+      if(copy->combined_depth_stencil){auto source=copy->source;source.aspect=Aspect::Stencil;read(source);}
       continue;
     }
     const auto& pass=std::get<Pass>(f.commands[n]);
+    const auto dead_store=[&](const std::optional<Attachment>& a,uint8_t slot){
+      if(a&&a->store==Store::Store&&!a->resolve&&later_overwrite(a->view))
+        masks[n]|=uint8_t(1u<<slot);
+    };
+    for(uint8_t slot=0;slot<4;++slot)dead_store(pass.colors[slot],slot);
+    dead_store(pass.depth,4);dead_store(pass.stencil,5);
+    if(dead_color_copies&&(DeadColorResolvePass(pass,masks[n])||DeadClearPass(pass,masks[n])))continue;
+
+    if(analysis) {
+      auto& action=analysis->actions[n];
+      // The ordered raster ABI exposes only attachment outputs. Skip work
+      // only if EVERY attached aspect is a plain store proven dead. A draw,
+      // even a full-screen light, is never treated as a full overwrite.
+      uint8_t attached=uint8_t((pass.depth?16:0)|(pass.stencil?32:0));
+      for(uint8_t slot=0;slot<4;++slot)if(pass.colors[slot])attached|=uint8_t(1u<<slot);
+      if(attached&&masks[n]==attached&&!pass.commands.empty()&&!pass.attachmentless_extent[0]) {
+        action.skip_draw_pass=true;
+        continue; // Neither the old loads nor the sampled inputs are consumed.
+      }
+      for(uint8_t slot=0;slot<4;++slot)if(const auto& a=pass.colors[slot];
+          a&&a->store==Store::StoreAndResolve&&a->resolve) {
+        if(later_overwrite(a->view))action.resolve_only_colors|=uint8_t(1u<<slot);
+        else if(later_overwrite(*a->resolve))action.omit_resolve|=uint8_t(1u<<slot);
+      }
+    }
+
+    // StoreAndResolve produces two independent results. Keep the resolved
+    // pair and its exact filters. The combined MSAA backing may be discarded
+    // only if BOTH aspects are overwritten before a read in this same plan.
+    if(resolve_only&&pass.depth&&pass.stencil) {
+      const auto& depth=*pass.depth;
+      const auto& stencil=*pass.stencil;
+      const auto pair=[](const SurfaceView& d,const SurfaceView& s) {
+        return d.aspect==Aspect::Depth&&s.aspect==Aspect::Stencil&&
+               d.surface==s.surface&&d.level==s.level&&d.slice==s.slice;
+      };
+      if(depth.store==Store::StoreAndResolve&&stencil.store==Store::StoreAndResolve&&
+         depth.resolve&&stencil.resolve&&pair(depth.view,stencil.view)&&
+         pair(*depth.resolve,*stencil.resolve)) {
+        if(later_overwrite(depth.view)&&later_overwrite(stencil.view))(*resolve_only)[n]=1;
+        else if(analysis&&later_overwrite(*depth.resolve)&&later_overwrite(*stencil.resolve))
+          analysis->actions[n].omit_resolve|=48u;
+      }
+    }
+
+    // Admission disallows sampling a subresource that this pass writes.
+    // Discard the future-overwrite facts invalidated by reads before adding
+    // this pass's writes, and stop walking draws once there are no facts left.
     for(const auto& c:pass.commands){
+      if(overwritten.empty())break;
       if(const auto* draw=std::get_if<FrameDraw>(&c)) {
-        if(draw->produced.HasViews())for(const auto& view:draw->produced)if(view)read(*view);
+        for(auto bits=draw->produced.Mask();bits;bits&=bits-1)
+          read(*draw->produced[std::countr_zero(bits)]);
       }
       else if(const auto* host=GetHostDraw(c)){for(const auto& input:host->fetches)if(input.produced)read(*input.produced);}
     }
     const auto attachment=[&](const std::optional<Attachment>& a,uint8_t slot){
       if(!a)return;
+      // An admitted resolve replaces its entire destination subresource.
+      // Even an omitted resolve has a later full replacement on this path.
+      if(a->resolve&&(analysis||a->resolve->aspect==Aspect::Color))overwrite(*a->resolve);
       if(a->load==Load::Load&&!(overwritten_loads[n]&(1u<<slot)))read(a->view);else overwrite(a->view);
-      // Keep resolves, final stores and partially updated targets intact.
-      if(a->store==Store::Store&&!a->resolve)pending[a->view.surface][a->view]={n,slot};
-      else if(auto found=pending.find(a->view.surface);found!=pending.end())found->second.erase(a->view);
     };
     for(uint8_t slot=0;slot<4;++slot)attachment(pass.colors[slot],slot);
     attachment(pass.depth,4);attachment(pass.stencil,5);
   }
 }
-struct PendingAttachment {size_t command;uint8_t slot;};
 // Some system pool resources forward every map-node allocation upstream.
 // Recycle exact-size nodes ourselves inside the worker's bounded arena.
 // Larger inputs retain ordinary allocation/deallocation semantics for overflow.
@@ -94,9 +162,9 @@ class AttachmentNodeResource final:public std::pmr::memory_resource {
 };
 }
 std::vector<uint8_t> DeadAttachmentStores(const FramePlan& f) {
-  std::map<SurfaceKey,std::map<SurfaceView,PendingAttachment>> pending;
+  std::map<SurfaceKey,std::set<SurfaceView>> overwritten;
   const auto loads=RedundantAttachmentLoads(f);std::vector<uint8_t> masks;
-  AttachmentStores(f,pending,loads,masks);return masks;
+  AnalyzeAttachmentLifetimes(f,overwritten,loads,masks);return masks;
 }
 bool DeadClearPass(const Pass& pass,uint8_t dead_stores) {
   if(pass.attachmentless_extent[0]||std::any_of(pass.commands.begin(),pass.commands.end(),
@@ -109,6 +177,13 @@ bool DeadClearPass(const Pass& pass,uint8_t dead_stores) {
   };
   for(uint8_t slot=0;slot<4;++slot)if(!dead(pass.colors[slot],slot))return false;
   return dead(pass.depth,4)&&dead(pass.stencil,5)&&attachment;
+}
+bool DeadColorResolvePass(const Pass& pass,uint8_t dead_stores) {
+  if(!(dead_stores&1u)||pass.commands.size()!=1||pass.depth||pass.stencil||
+     !pass.colors[0]||pass.colors[0]->resolve||pass.colors[0]->store!=Store::Store||
+     pass.colors[1]||pass.colors[2]||pass.colors[3])return false;
+  const auto* draw=GetHostDraw(pass.commands.front());
+  return draw&&(draw->program==HostProgram::Resolve||draw->program==HostProgram::ResolveMSAA);
 }
 namespace {
 bool FullHostColorOverwrite(const FramePlan& f,const Pass& pass,const HostDraw& host,
@@ -145,8 +220,9 @@ void AnalyzeFrameAttachments(const FramePlan& f,FrameAttachmentAnalysis& scratch
                              const FrameSurfaceIndex* index) {
   AttachmentLoads(f,scratch.redundant_loads,index);
   AttachmentNodeResource nodes{scratch.arena.get(),scratch.kArenaBytes};
-  std::pmr::map<SurfaceKey,std::pmr::map<SurfaceView,PendingAttachment>> pending{&nodes};
-  AttachmentStores(f,pending,scratch.redundant_loads,scratch.dead_stores,index);
+  std::pmr::map<SurfaceKey,std::pmr::set<SurfaceView>> overwritten{&nodes};
+  AnalyzeAttachmentLifetimes(f,overwritten,scratch.redundant_loads,scratch.dead_stores,index,
+                             &scratch.dead_color_copies,&scratch.resolve_only_depth_stencil,&scratch);
 }
 std::optional<ImageCopy> IdentityResolveCopy(const FramePlan& f,const Pass& pass,
                                              const FrameSurfaceIndex* index) {
@@ -233,15 +309,42 @@ static Pass& AppendPassImpl(FramePlan& frame,Pass next,bool explicit_clear) {
       *previous=std::move(next);return *previous;
     }
   }
-  const auto compatible=[](const std::optional<Attachment>& a,const std::optional<Attachment>& b) {
+  bool terminal_resolve=false;
+  const auto compatible=[&](const std::optional<Attachment>& a,const std::optional<Attachment>& b) {
     if(bool(a)!=bool(b))return false;
-    return !a||(a->view==b->view&&!a->resolve&&!b->resolve&&
-        a->store==Store::Store&&b->store==Store::Store&&b->load==Load::Load);
+    if(!a)return true;
+    if(a->view!=b->view||a->resolve||a->store!=Store::Store||b->load!=Load::Load)return false;
+    if(!b->resolve)return b->store==Store::Store;
+    if(!next.commands.empty()||a->view.aspect==Aspect::Color||b->filter!=ResolveFilter::Sample0||
+       (a->load!=Load::Load&&a->load!=Load::Clear)||
+       (b->store!=Store::Resolve&&b->store!=Store::StoreAndResolve))return false;
+    // Sample-zero depth/stencil resolve has no color averaging or conversion.
+    // Binding its destination early must not affect any earlier sample.
+    const auto reads_destination=[&](const auto& view) {
+      return view&&SampledViewContains(*view,*b->resolve);
+    };
+    for(const auto& command:previous->commands) {
+      if(const auto* draw=std::get_if<FrameDraw>(&command)) {
+        for(auto bits=draw->produced.Mask();bits;bits&=bits-1)
+          if(reads_destination(draw->produced[std::countr_zero(bits)]))return false;
+      } else if(const auto* host=GetHostDraw(command)) {
+        if(std::ranges::any_of(host->fetches,[&](const auto& fetch){return reads_destination(fetch.produced);}))return false;
+      }
+    }
+    terminal_resolve=true;return true;
   };
   bool merge=previous&&previous->attachmentless_extent==next.attachmentless_extent&&compatible(previous->depth,next.depth)&&compatible(previous->stencil,next.stencil);
   if(merge)for(size_t slot=0;slot<next.colors.size();++slot)
     merge&=compatible(previous->colors[slot],next.colors[slot]);
   if(merge) {
+    const auto finish=[](std::optional<Attachment>& a,const std::optional<Attachment>& b) {
+      if(!b||!b->resolve)return;
+      a->store=b->store;a->resolve=b->resolve;a->filter=b->filter;
+    };
+    if(terminal_resolve) {
+      for(size_t slot=0;slot<next.colors.size();++slot)finish(previous->colors[slot],next.colors[slot]);
+      finish(previous->depth,next.depth);finish(previous->stencil,next.stencil);
+    }
     previous->commands.insert(previous->commands.end(),std::make_move_iterator(next.commands.begin()),
                               std::make_move_iterator(next.commands.end()));
     return *previous;
@@ -257,6 +360,31 @@ Pass& AppendClearPass(FramePlan& frame,Pass next) {
 const Surface* FindSurface(const FramePlan& f,SurfaceKey key) {
   for(const auto& s:f.surfaces)if(s&&s->key==key)return s.get();
   return nullptr;
+}
+void EraseSurfaceContents(SurfaceContents& contents,SurfaceKey key) {
+  const auto first=contents.lower_bound(SurfaceView{key});
+  auto last=first;
+  while(last!=contents.end()&&last->surface==key)++last;
+  contents.erase(first,last);
+}
+void ReplaceDeclaredSurfaceContents(SurfaceContents& current,const SurfaceContents& accepted,
+                                   std::span<const std::shared_ptr<const Surface>> declared) {
+  // Admission returns only declared allocations. Keep the existing nodes for
+  // views that are still defined, and leave all other generations untouched.
+  for(const auto& surface:declared) {
+    const auto key=surface->key;
+    auto existing=current.lower_bound(SurfaceView{key});
+    auto next=accepted.lower_bound(SurfaceView{key});
+    const auto belongs=[&](auto i){return i!=current.end()&&i->surface==key;};
+    for(;next!=accepted.end()&&next->surface==key;++next) {
+      while(belongs(existing)&&*existing<*next)existing=current.erase(existing);
+      if(belongs(existing)&&*existing==*next)++existing;
+      else current.emplace_hint(existing,*next);
+    }
+    const auto first=existing;
+    while(belongs(existing))++existing;
+    current.erase(first,existing);
+  }
 }
 bool FrameSurfaceIndex::Build(const FramePlan& frame) {
   Clear();
@@ -375,25 +503,24 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
   const auto find=[&](SurfaceKey key)->const Surface* {
     return declarations.Find(key);
   };
-  const auto view_valid=[&](const SurfaceView& v){return View(find(v.surface),v);};
   const auto sampled_valid=[&](const SampledSurfaceView& v,std::string& e,bool ms=false) {
     return ValidateSampledViewOf(find(v.surface),v,e,ms);
   };
   SurfaceContents contents;
   DrawResourceValidationCache resources;
-  for(const auto& v:initial)if(find(v.surface)) {
-    if(!view_valid(v))return Reject(error,"Initial frame content has an invalid view");
+  for(const auto& v:initial)if(const auto* surface=find(v.surface)) {
+    if(!View(surface,v))return Reject(error,"Initial frame content has an invalid view");
     contents.insert(v);
   }
   size_t draw_count=0;
   for(const auto& command:f.commands) {
     if(const auto* copy=std::get_if<ImageCopy>(&command)) {
-      if(!view_valid(copy->source)||!view_valid(copy->destination)||
+      const auto* src=find(copy->source.surface);
+      const auto* dst=find(copy->destination.surface);
+      if(!View(src,copy->source)||!View(dst,copy->destination)||
          !contents.contains(copy->source)||SameStorage(copy->source,copy->destination)||
          copy->source.aspect!=copy->destination.aspect)
         return Reject(error,"Image copy has an undefined source or aliased destination");
-      const auto* src=find(copy->source.surface);
-      const auto* dst=find(copy->destination.surface);
       const bool combined=src->format==Format::Depth32FloatStencil8;
       if(src->format!=dst->format||src->samples!=1||dst->samples!=1||
          combined!=copy->combined_depth_stencil||
@@ -446,13 +573,16 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
     for(const auto& a:pass.colors)if(!role(a,Aspect::Color))return Reject(error,"Invalid color attachment aspect");
     if(!role(pass.depth,Aspect::Depth)||!role(pass.stencil,Aspect::Stencil))
       return Reject(error,"Invalid depth/stencil attachment aspect");
-    for(const auto* a:attachments) {
-      if(!view_valid(a->view)||a->load>=Load::Count||a->store>=Store::Count||
+    std::array<Format,attachment_limit> attachment_formats{};
+    for(size_t i=0;i<attachments.size();++i) {
+      const auto* a=attachments[i];
+      const auto* s=find(a->view.surface);
+      if(!View(s,a->view)||a->load>=Load::Count||a->store>=Store::Count||
          !occupy(a->view)||!std::isfinite(a->clear_depth)||
          a->clear_depth<0||a->clear_depth>1||a->clear_stencil>255)
         return Reject(error,"Invalid ordered frame attachment");
       for(double c:a->clear_color)if(!std::isfinite(c))return Reject(error,"Nonfinite frame clear color");
-      const auto* s=find(a->view.surface);
+      attachment_formats[i]=s->format;
       const auto w=Width(*s,a->view),h=Height(*s,a->view);
       if(!width){width=w;height=h;samples=s->samples;}
       if(width!=w||height!=h||samples!=s->samples)return Reject(error,"Ordered pass attachment dimensions differ");
@@ -470,27 +600,30 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
            (a->view.aspect==Aspect::Depth&&a->filter==ResolveFilter::Average)||
            (a->view.aspect==Aspect::Stencil&&a->filter!=ResolveFilter::Sample0))
           return Reject(error,"Unsupported ordered attachment resolve filter");
-        if(!view_valid(*a->resolve)||a->resolve->aspect!=a->view.aspect||s->samples==1||
+        const auto* dst=find(a->resolve->surface);
+        if(!View(dst,*a->resolve)||a->resolve->aspect!=a->view.aspect||s->samples==1||
            SameStorage(a->view,*a->resolve)||contains(*a->resolve))
           return Reject(error,"Invalid ordered pass resolve destination");
-        const auto* dst=find(a->resolve->surface);
         if(dst->samples!=1||dst->format!=s->format||Width(*dst,*a->resolve)!=w||Height(*dst,*a->resolve)!=h)
           return Reject(error,"Ordered pass resolve format or extent differs");
         occupy(*a->resolve);writes[write_count++]=*a->resolve;
       }
     }
     std::array<Format,4> color_formats{};
-    for(size_t i=0;i<4;++i)if(pass.colors[i])color_formats[i]=find(pass.colors[i]->view.surface)->format;
-    const auto depth_format=pass.depth?find(pass.depth->view.surface)->format:Format::Invalid;
-    const auto stencil_format=pass.stencil?find(pass.stencil->view.surface)->format:Format::Invalid;
+    size_t color_count=0;
+    for(size_t i=0;i<pass.colors.size();++i)if(pass.colors[i])color_formats[i]=attachment_formats[color_count++];
+    const auto depth_format=pass.depth?attachment_formats[color_count]:Format::Invalid;
+    const auto stencil_format=pass.stencil?attachment_formats[color_count+bool(pass.depth)]:Format::Invalid;
     if(pass.depth&&pass.stencil) {
-      const auto* depth=find(pass.depth->view.surface);
-      const auto* stencil=find(pass.stencil->view.surface);
-      if((depth->format==Format::Depth32FloatStencil8||stencil->format==Format::Depth32FloatStencil8)&&
+      if((depth_format==Format::Depth32FloatStencil8||stencil_format==Format::Depth32FloatStencil8)&&
          !SameStorage(pass.depth->view,pass.stencil->view))
         return Reject(error,"Combined depth/stencil views must share an allocation");
     }
     draw_count+=pass.commands.size();if(draw_count>20000)return Reject(error,"Ordered frame draw budget exceeded");
+    // Within this pass the write set is fixed. Commands may define additional
+    // contents but cannot invalidate a previously accepted read until store.
+    // Borrow exact immutable views only until the end of this pass.
+    std::array<const SampledSurfaceView*,kFetchCount> approved_inputs{};
     for(const auto& command:pass.commands) {
       if(const auto* clear=std::get_if<RectClear>(&command)) {
         const auto& rect=clear->rectangle;
@@ -522,13 +655,9 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
           return Reject(error,"Host utility sample-mask lowering is required");
         for(const auto& stream:p.streams)if(stream!=Stream{})return Reject(error,"Host utility has an unexpected vertex stream");
         for(float value:host->blend_color)if(!std::isfinite(value))return Reject(error,"Nonfinite host blend color");
-        for(size_t i=0;i<4;++i) {
-          const auto format=pass.colors[i] ? find(pass.colors[i]->view.surface)->format : Format::Invalid;
-          if(p.colors[i]!=format)return Reject(error,"Host utility color formats differ from its ordered pass");
-        }
-        const auto depth=pass.depth ? find(pass.depth->view.surface)->format : Format::Invalid;
-        const auto stencil=pass.stencil ? find(pass.stencil->view.surface)->format : Format::Invalid;
-        if(p.depth!=depth||p.stencil!=stencil)return Reject(error,"Host utility depth/stencil differs from its ordered pass");
+        if(p.colors!=color_formats)return Reject(error,"Host utility color formats differ from its ordered pass");
+        if(p.depth!=depth_format||p.stencil!=stencil_format)
+          return Reject(error,"Host utility depth/stencil differs from its ordered pass");
         const auto& info=kHostPrograms[size_t(host->program)];const auto& constants=host->constants;
         if(info.constants&&(!constants.source||!constants.source->generation||constants.offset%16||
            constants.source->value.size()>64*1024*1024||constants.offset>constants.source->value.size()||
@@ -541,16 +670,17 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
             if(input.produced||input.image||input.sampler)return Reject(error,"Host utility has an unexpected texture input");
             continue;
           }
-          if(!input.sampler||!ValidateSampler(*input.sampler,error)||bool(input.produced)==bool(input.image))
+          if(!input.sampler||!resources.CheckSampler(input.sampler,error)||bool(input.produced)==bool(input.image))
             return Reject(error,"Host utility requires one image owner and a valid sampler per input");
           const bool multisampled=info.multisampled&(1u<<slot);
           if(input.image) {
-            if(multisampled||input.image->kind!=ImageKind::Texture2D||!ValidateImage(*input.image,error))
+            if(multisampled||input.image->kind!=ImageKind::Texture2D||!resources.CheckImage(input.image,error))
               return Reject(error,"Host static texture type differs from its ABI");
           }else {
             const auto& view=*input.produced;
-            if(!sampled_valid(view,error,multisampled)||view.kind!=ImageKind::Texture2D||view.levels!=1||view.slices!=1||
-               !SampledViewDefined(view,contents)||(find(view.surface)->samples>1)!=multisampled)
+            const auto* source=find(view.surface);
+            if(!ValidateSampledViewOf(source,view,error,multisampled)||view.kind!=ImageKind::Texture2D||
+               view.levels!=1||view.slices!=1||!SampledViewDefined(view,contents)||(source->samples>1)!=multisampled)
               return Reject(error,"Host utility samples undefined or incorrectly sampled GPU content");
             for(const auto& attachment:std::span(writes.data(),write_count))if(SampledViewContains(view,attachment))
               return Reject(error,"Host utility samples its active attachment");
@@ -576,14 +706,19 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
       if(c.width!=width||c.height!=height||p.samples!=samples)return Reject(error,"Draw extent differs from its ordered pass");
       if(p.colors!=color_formats)return Reject(error,"Draw color formats differ from its ordered pass");
       if(p.depth!=depth_format||p.stencil!=stencil_format)return Reject(error,"Draw depth/stencil differs from its ordered pass");
-      for(size_t slot=0;slot<item.produced.size();++slot)if(item.produced[slot]) {
+      for(auto bits=item.produced.Mask();bits;bits&=bits-1) {
+        const size_t slot=std::countr_zero(bits);
         const auto& view=*item.produced[slot];
+        const auto& fetch=c.draw.fetches[slot];
+        if(fetch.image||!fetch.sampler)
+          return Reject(error,"Draw samples unavailable GPU-produced content");
+        if(approved_inputs[slot]&&*approved_inputs[slot]==view)continue;
         if(!sampled_valid(view,error))return false;
-        if(view.aspect==Aspect::Stencil||!SampledViewDefined(view,contents)||
-           c.draw.fetches[slot].image||!c.draw.fetches[slot].sampler)
+        if(view.aspect==Aspect::Stencil||!SampledViewDefined(view,contents))
           return Reject(error,"Draw samples unavailable GPU-produced content");
         for(const auto& attachment:std::span(writes.data(),write_count))if(SampledViewContains(view,attachment))
           return Reject(error,"Ordered pass samples its active render attachment");
+        approved_inputs[slot]=&view;
       }
     }
     for(const auto* a:attachments) {
@@ -596,9 +731,11 @@ static bool ValidateFrameImpl(const FramePlan& f,const SurfaceContents& initial,
       if(a->store==Store::Discard||a->store==Store::Resolve)contents.erase(a->view);
     }
   }
-  if(f.output&&(!view_valid(*f.output)||f.output->aspect!=Aspect::Color||
-               find(f.output->surface)->samples!=1||!contents.contains(*f.output)))
-    return Reject(error,"Frame output is unavailable or discarded");
+  if(f.output) {
+    const auto* output=find(f.output->surface);
+    if(!View(output,*f.output)||f.output->aspect!=Aspect::Color||output->samples!=1||!contents.contains(*f.output))
+      return Reject(error,"Frame output is unavailable or discarded");
+  }
   final=std::move(contents);
   error.clear();return true;
 }

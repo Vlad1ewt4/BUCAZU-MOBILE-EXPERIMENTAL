@@ -24,9 +24,11 @@ struct ResourceCacheStats {
   uint64_t resident_constant_bytes=0,constant_evictions=0;
   uint64_t page_memory_allocations=0,page_memory_reuses=0,free_page_bytes=0;
   uint64_t prepared_view_hits=0,prepared_view_misses=0;
+  uint64_t idle_page_transfers=0,transient_geometry_uploads=0,transient_geometry_bytes=0;
+  uint64_t transient_geometry_fallbacks=0;
   uint64_t frame_upload_buffer_creates=0,frame_upload_buffer_reuses=0,frame_upload_resident_bytes=0,frame_uploaded_bytes=0;
 };
-// Render-worker-only transient constants. Unlike ResourceCache, these views
+// Worker-local transient constants and geometry. Unlike ResourceCache, these views
 // are valid only while their batch lease is held. The live frame adapter keeps
 // that lease through both CPU encoding and GPU completion. Escaping immutable
 // draws continue to use ResourceCache and never enter this pool.
@@ -46,8 +48,9 @@ class FrameUploadPool {
     Batch(std::shared_ptr<Impl>,size_t);
     std::shared_ptr<Impl> pool_;
     size_t slot_=0,page_=0,offset_=0;
+    bool exhausted_=false;
   };
-  // Keep the older-device allocation split: 32 MiB transient constants out
+  // Keep the older-device allocation split: 32 MiB transient uploads out
   // of 128 MiB total, leaving 96 MiB for immutable uploads. High-memory
   // devices retain their larger, separately measured bounded working set.
   static size_t Budget(size_t total) { return std::min(total/4,size_t(96*1024*1024)); }

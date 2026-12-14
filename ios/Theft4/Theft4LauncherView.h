@@ -15,6 +15,7 @@
 @property(nonatomic, readonly) UISwitch *enhancedOutput;
 @property(nonatomic, readonly) UISwitch *fsrBoost;
 @property(nonatomic, readonly) UISegmentedControl *renderResolution;
+@property(nonatomic, readonly) UISegmentedControl *frameLimit;
 @property(nonatomic, readonly) UISwitch *fsrUpscaling;
 @property(nonatomic, readonly) UISlider *sharpening;
 @property(nonatomic, readonly) uint32_t renderHeight;

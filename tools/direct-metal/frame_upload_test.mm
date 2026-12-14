@@ -12,6 +12,27 @@ using namespace theft4::metal;
 using Clock=std::chrono::steady_clock;
 namespace {
 void Require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+void GeometryPageTransfer(Renderer& renderer) {
+  FrameUploadPool pool(renderer,2*1024*1024);
+  auto donor=pool.Acquire(),live=pool.Acquire();
+  Require(donor&&live,"Missing upload leases");
+  std::vector<uint8_t> bytes(64*1024,0x53);
+  auto retired=donor->TryUpload(bytes);
+  auto first=live->TryUpload(bytes);
+  Require(first.buffer&&retired.buffer&&first.buffer!=retired.buffer,"Aliased active upload pages");
+  donor.reset();
+  for(int i=1;i<16;++i)
+    Require(live->TryUpload(bytes).buffer==first.buffer,"Unexpected page break");
+  bytes[0]=0x74;
+  auto next=live->TryUpload(bytes);
+  Require(next.buffer==retired.buffer&&next.offset==0,"Idle upload page was not transferred");
+  Require(static_cast<const uint8_t*>(first.buffer.contents)[0]==0x53&&
+          static_cast<const uint8_t*>(next.buffer.contents)[0]==0x74,"Live geometry overwritten");
+  auto other=pool.Acquire();
+  Require(other&&!other->TryUpload(bytes).buffer,"Borrowed an active page at capacity");
+  ResourceCacheStats stats;pool.AddStats(stats);
+  Require(stats.frame_upload_resident_bytes==2*1024*1024,"Upload pool exceeded budget");
+}
 nlohmann::json DelayedGpu(Renderer& renderer) {
   // Four pending batches must remain distinct while actual GPU reads are
   // deliberately blocked. The fifth admission falls back rather than reuses.
@@ -126,6 +147,7 @@ int main(int argc,char** argv) {
   if(argc!=2)return 2;
   try {@autoreleasepool {
     Renderer renderer(3);Require(renderer.Ready(),"Metal unavailable");nlohmann::json report;
+    GeometryPageTransfer(renderer);
     report["safety"]=DelayedGpu(renderer);
     for(size_t trial=0;trial<4;++trial)for(size_t order=0;order<4;++order) {
       const auto mode=(trial+order)%4;const bool pooled=mode&1,stable=mode&2;

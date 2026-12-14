@@ -42,6 +42,10 @@ NSDictionary *Dictionary(const Json& value) {
   if (!ok && failure) *failure = [NSString stringWithUTF8String:error.c_str()];
   return ok;
 }
++ (void)trimRuntimeUploads {
+  theft4::astc::TrimRuntimeUploads();
+}
+
 + (BOOL)isCompleteForGame:(NSURL *)game support:(NSURL *)support {
   try {
     const auto started = std::chrono::steady_clock::now();

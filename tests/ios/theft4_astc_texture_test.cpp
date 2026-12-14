@@ -128,6 +128,32 @@ int main() {
     astc.rgba8_supported = true;
     const auto cache_file = policy_root / "astc-v1" / (TextureCacheKey(input) + ".bin");
     const auto persisted_bytes = fs::file_size(cache_file);
+    BackendPolicy shared = astc;
+    shared.share_cached_astc = true;
+    BackendPayload first, second;
+    Check(PrepareForBackend(input, shared, first, &error) && first.borrowed &&
+              first.converted.payload.empty() && first.View().payload == encoded_payload &&
+              PrepareForBackend(input, shared, second, &error) && first.borrowed == second.borrowed,
+          "Repeated upload did not share immutable checked ASTC bytes");
+    TrimRuntimeUploads();
+    Check(PrepareForBackend(input, shared, second, &error) && second.borrowed &&
+              first.borrowed != second.borrowed && first.View().payload == second.View().payload,
+          "Memory pressure must retire cached owners but preserve in-flight bytes");
+    auto changed_mips = mips;
+    changed_mips[0].base_array_layer++;
+    auto different = input;
+    different.mips = changed_mips;
+    Check(PrepareForBackend(different, shared, second, &error) &&
+              second.View().mips[0].base_array_layer == changed_mips[0].base_array_layer &&
+              second.borrowed != first.borrowed, "Layout alias in ASTC upload cache");
+    Check(PrepareForBackend(input, shared, second, &error) &&
+              PrepareForBackend(input, shared, second, &error) && second.borrowed,
+          "Could not reload original mip chain");
+    fs::resize_file(cache_file, 1);
+    Check(PrepareForBackend(input, shared, second, &error) && !second.borrowed &&
+              second.outcome == PreparationOutcome::AstcEncoded &&
+              second.View().payload == encoded_payload && first.View().payload == encoded_payload,
+          "Truncated file served from cache or evicted upload invalidated");
     BackendPolicy unsupported_astc{false, true, false, true, policy_root};
     Check(PrepareForBackend(input, unsupported_astc, route, &error) &&
               route.storage == PayloadStorage::Rgba8 && route.outcome == PreparationOutcome::RgbaFallback &&

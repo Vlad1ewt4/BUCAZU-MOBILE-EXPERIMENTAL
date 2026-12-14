@@ -30,6 +30,68 @@ FramePlan Plan() {
 int main() {
   std::string error;SurfaceContents result;
   {
+    FrameAttachmentAnalysis a;
+    auto plan=Plan();
+    Pass overwrite;overwrite.colors[0]=Color(3);
+    plan.commands.push_back(overwrite);
+    assert(ValidateFrame(plan,{},result,error));
+    AnalyzeFrameAttachments(plan,a);
+    assert(a.actions[1].skip_draw_pass&&!a.actions[2].skip_draw_pass);
+    // The skipped light no longer consumes the resolved image, but its
+    // contents can still escape the batch until explicitly replaced.
+    assert(!a.actions[0].omit_resolve);
+    overwrite.colors[0]=Color(2);
+    plan.commands.push_back(overwrite);
+    AnalyzeFrameAttachments(plan,a);
+    assert(a.actions[0].omit_resolve==1);
+    std::get<Pass>(plan.commands[2]).colors[0]->load=Load::Load;
+    AnalyzeFrameAttachments(plan,a);
+    assert(!a.actions[1].skip_draw_pass&&!a.actions[0].omit_resolve);
+    overwrite.colors[0]=Color(1);
+    plan.commands.push_back(overwrite);
+    AnalyzeFrameAttachments(plan,a);
+    assert(a.actions[0].resolve_only_colors==1);
+    // Do not lose a live second lighting output.
+    auto capture=DrawFor();capture->draw.pipeline.colors[1]=Format::RGBA8Unorm;
+    Pass light;light.colors[0]=Color(2);light.colors[1]=Color(3);
+    light.commands={FrameDraw{capture,{}}};
+    overwrite.colors[0]=Color(2);
+    plan.commands={light,overwrite};
+    assert(ValidateFrame(plan,{},result,error));
+    AnalyzeFrameAttachments(plan,a);assert(!a.actions[0].skip_draw_pass);
+    overwrite.colors[0]=Color(3);plan.commands.push_back(overwrite);
+    AnalyzeFrameAttachments(plan,a);assert(a.actions[0].skip_draw_pass);
+  }
+  {
+    FramePlan f;f.sequence=1;
+    auto first=SurfaceFor(51),second=SurfaceFor(52);
+    first->format=second->format=Format::Depth32FloatStencil8;
+    f.surfaces={first,second};
+    Pass init;init.depth=Color(51);init.depth->view.aspect=Aspect::Depth;
+    init.stencil=init.depth;init.stencil->view.aspect=Aspect::Stencil;
+    Pass replace=init;replace.depth->view.surface=replace.stencil->view.surface=second->key;
+    ImageCopy copy{init.depth->view,replace.depth->view,{},{},{4,4},true};
+    f.commands={init,copy,replace};
+    FrameAttachmentAnalysis a;
+    assert(ValidateFrame(f,{},result,error));AnalyzeFrameAttachments(f,a);
+    assert(a.actions[1].skip_depth_copy);
+    std::get<Pass>(f.commands[2]).stencil->load=Load::Load;
+    assert(ValidateFrame(f,{},result,error));AnalyzeFrameAttachments(f,a);
+    assert(!a.actions[1].skip_depth_copy);
+  }
+  {
+    auto capture=DrawFor();
+    auto bytes=std::make_shared<Bytes>();bytes->generation=1;
+    bytes->shared_value=std::make_shared<const std::vector<uint8_t>>(4,255);
+    auto image=std::make_shared<Image>();image->source=bytes;
+    image->format=Format::RGBA8Unorm;image->width=image->height=1;
+    image->mips.push_back({0,0,1,1,1,4,4,0,4});
+    capture->draw.fetches[0].image=image;
+    assert(bytes->value.empty()&&Validate(*capture,error));
+    image->mips[0].offset=1;
+    assert(!Validate(*capture,error));
+  }
+  {
     Pass clear;clear.colors[0]=Color(1);clear.colors[1]=Color(2);
     assert(!DeadClearPass(clear,1));assert(DeadClearPass(clear,3));
     clear.depth=Attachment{};clear.depth->view={{3,1},0,0,Aspect::Depth};clear.depth->store=Store::Store;
@@ -45,6 +107,34 @@ int main() {
     auto masks=DeadAttachmentStores(dependency);assert(!DeadClearPass(seed,masks[0]));
     dependency.commands={seed,overwrite};masks=DeadAttachmentStores(dependency);assert(DeadClearPass(seed,masks[0]));
     assert(!DeadClearPass(overwrite,masks[1])); // Final stored content remains observable.
+  }
+
+  {
+    FramePlan plan;plan.sequence=1;plan.surfaces={SurfaceFor(1),SurfaceFor(2),SurfaceFor(3)};
+    Pass seed;seed.colors[0]=Color(1);
+    Pass replace;replace.colors[0]=Color(2);
+    ImageCopy first{seed.colors[0]->view,replace.colors[0]->view,{},{},{4,4},false};
+    plan.output=first.destination;
+    plan.commands={seed,first,replace};
+    FrameAttachmentAnalysis analysis;
+    assert(ValidateFrame(plan,{},result,error));
+    AnalyzeFrameAttachments(plan,analysis);
+    assert(analysis.dead_color_copies==std::vector<uint8_t>({0,1,0}));
+    auto without_copy=plan;without_copy.commands.erase(without_copy.commands.begin()+1);
+    SurfaceContents without_copy_result;
+    assert(ValidateFrame(without_copy,{},without_copy_result,error)&&without_copy_result==result);
+
+    ImageCopy reader{first.destination,Color(3).view,{},{},{4,4},false};
+    plan.commands={seed,first,reader,replace};
+    assert(ValidateFrame(plan,{},result,error));
+    AnalyzeFrameAttachments(plan,analysis);
+    assert(analysis.dead_color_copies==std::vector<uint8_t>({0,0,0,0}));
+
+    ImageCopy partial=first;partial.extent={2,2};
+    plan.commands={seed,first,partial};
+    assert(ValidateFrame(plan,{},result,error));
+    AnalyzeFrameAttachments(plan,analysis);
+    assert(analysis.dead_color_copies==std::vector<uint8_t>({0,0,0}));
   }
 
   {
@@ -139,8 +229,8 @@ int main() {
   }
 
   // Consecutive title draws retain their order in a single encoder. Admission
-  // still sees the actual initial clear; later clears, target changes, copies,
-  // discard stores and resolves are boundaries and cannot disappear.
+  // still sees the actual initial clear; later clears, target changes, copies
+  // and discard stores are boundaries.
   FramePlan joined;joined.sequence=1;joined.surfaces={SurfaceFor(101),SurfaceFor(102)};
   Pass begin;begin.colors[0]=Color(101);begin.colors[0]->clear_color={0.25,0,0,1};
   AppendPass(joined,begin);
@@ -177,6 +267,64 @@ int main() {
   AppendPass(boundary,continuation);assert(boundary.commands.size()==2);
   boundary=joined;boundary.commands.push_back(ImageCopy{});AppendPass(boundary,continuation);
   assert(boundary.commands.size()==3);
+  {
+    FramePlan reference;reference.sequence=1;reference.surfaces={SurfaceFor(1,4),SurfaceFor(2)};
+    auto source=SurfaceFor(11,4),destination=SurfaceFor(12);
+    source->format=destination->format=Format::Depth32FloatStencil8;
+    reference.surfaces={source,destination};
+    Pass geometry;geometry.depth=Color(11);geometry.depth->view.aspect=Aspect::Depth;
+    geometry.stencil=geometry.depth;geometry.stencil->view.aspect=Aspect::Stencil;
+    auto capture=DrawFor();
+    capture->draw.pipeline.samples=4;capture->draw.pipeline.colors={};
+    capture->draw.pipeline.depth=capture->draw.pipeline.stencil=source->format;
+    geometry.commands={FrameDraw{capture,{}}};
+    Pass resolve;
+    resolve.depth=geometry.depth;resolve.depth->load=Load::Load;
+    resolve.depth->resolve=SurfaceView{{12,1},0,0,Aspect::Depth};
+    resolve.depth->filter=ResolveFilter::Sample0;
+    resolve.stencil=resolve.depth;resolve.stencil->view.aspect=Aspect::Stencil;
+    resolve.stencil->resolve->aspect=Aspect::Stencil;
+    for(const auto store:{Store::Resolve,Store::StoreAndResolve}) {
+      resolve.depth->store=resolve.stencil->store=store;
+      reference.commands={geometry,resolve};
+      auto fused=reference;fused.commands.pop_back();AppendPass(fused,resolve);
+      assert(fused.commands.size()==1&&std::get<Pass>(fused.commands[0]).depth->store==store);
+      SurfaceContents separate_contents,fused_contents;
+      assert(ValidateFrame(reference,{},separate_contents,error));
+      assert(ValidateFrame(fused,{},fused_contents,error)&&separate_contents==fused_contents);
+    }
+    // Keep sample-zero resolve results while discarding only MSAA storage
+    // that will be overwritten. A load of either aspect blocks the fold.
+    FrameAttachmentAnalysis analysis;
+    for(bool load_depth:{false,true})for(bool load_stencil:{false,true}) {
+      auto next=geometry;
+      if(load_depth)next.depth->load=Load::Load;
+      if(load_stencil)next.stencil->load=Load::Load;
+      reference.commands={geometry,resolve,next};
+      assert(ValidateFrame(reference,{},result,error));
+      AnalyzeFrameAttachments(reference,analysis);
+      assert(bool(analysis.resolve_only_depth_stencil[1])==(!load_depth&&!load_stencil));
+      assert(result.contains(*resolve.depth->resolve)&&result.contains(*resolve.stencil->resolve));
+    }
+    reference.commands={geometry,resolve};
+    AnalyzeFrameAttachments(reference,analysis);
+    assert(!analysis.resolve_only_depth_stencil[1]); // Cross-frame stores survive.
+    Pass new_depth;
+    new_depth.depth=Color(12);new_depth.depth->view.aspect=Aspect::Depth;
+    new_depth.stencil=new_depth.depth;new_depth.stencil->view.aspect=Aspect::Stencil;
+    reference.commands.push_back(new_depth);
+    assert(ValidateFrame(reference,{},result,error));AnalyzeFrameAttachments(reference,analysis);
+    assert(analysis.actions[1].omit_resolve==48);
+    std::get<Pass>(reference.commands.back()).stencil->load=Load::Load;
+    AnalyzeFrameAttachments(reference,analysis);assert(!analysis.actions[1].omit_resolve);
+    auto dependent=geometry;
+    std::get<FrameDraw>(dependent.commands[0]).produced[0]=*resolve.depth->resolve;
+    reference.commands={dependent};AppendPass(reference,resolve);
+    assert(reference.commands.size()==2);
+    assert(ValidateFrame(reference,{*resolve.depth->resolve},result,error));
+    reference.commands={geometry};resolve.commands=geometry.commands;
+    AppendPass(reference,resolve);assert(reference.commands.size()==2);
+  }
   FramePlan attachmentless;attachmentless.sequence=100;
   Pass no_targets;no_targets.attachmentless_extent={4,4};
   auto no_target_draw=DrawFor();no_target_draw->draw.pipeline.colors={};
@@ -205,6 +353,23 @@ int main() {
     SurfaceContents untouched{{{999,1},0,0,Aspect::Color}};auto before=untouched;
     assert(!ValidateFrame(f,initial,untouched,error));assert(!error.empty());assert(untouched==before);
   };
+  {
+    auto repeated=Plan();
+    auto& pass=std::get<Pass>(repeated.commands[1]);
+    auto second=std::get<FrameDraw>(pass.commands.front());
+    pass.commands.emplace_back(second);
+    assert(ValidateFrame(repeated,{},result,error));
+    auto& last=std::get<FrameDraw>(pass.commands.back());
+    auto missing=DrawFor();missing->draw.fetches[0].sampler.reset();
+    last.capture=missing;reject(repeated);
+    last=second;last.produced[0]->level=1;reject(repeated);
+    last=second;last.produced[0]->surface.generation=99;reject(repeated);
+    last=second;last.produced[0]->swizzle[0]=Swizzle(999);reject(repeated);
+    last=second;
+    Pass conflict;conflict.colors[0]=Color(2);conflict.commands.emplace_back(second);
+    repeated.commands.emplace_back(std::move(conflict));
+    reject(repeated); // A cached read cannot survive a pass boundary.
+  }
   auto bad=Plan();std::get<Pass>(bad.commands[0]).colors[0]->load=Load::Load;reject(bad);
   bad=Plan();std::get<Pass>(bad.commands[0]).colors[0]->store=Store::Discard;reject(bad);
   bad=Plan();std::get<Pass>(bad.commands[0]).colors[0]->resolve.reset();reject(bad);

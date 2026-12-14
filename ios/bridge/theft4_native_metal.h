@@ -169,6 +169,7 @@ class Renderer {
   // pipeline and reflected resource ABI when only those tests change.
   std::shared_ptr<const Pipeline> MakeDepthVariant(const Pipeline& base,
       MTLDepthStencilDescriptor* depth,std::string& error);
+  void ConfigureRectClearLibrary(const std::string& directory);
   // Persistent PSOs are optional. Failures fall back to normal compilation.
   void ConfigurePipelineArchive(const std::string& path);
   void FlushPipelineArchive();

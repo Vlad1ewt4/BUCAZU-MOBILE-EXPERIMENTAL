@@ -9,6 +9,7 @@
 #include <mutex>
 #include <mach/mach.h>
 #include "theft4_bounded_cache_sweep.h"
+#include "theft4_p27_upload_rebalance.h"
 
 namespace theft4::metal {
 struct FrameUploadPool::Impl {
@@ -20,7 +21,7 @@ struct FrameUploadPool::Impl {
   const bool diagnostics=!theft4_retail_mode();
   std::mutex mutex;std::array<Slot,slot_count> slots;
   size_t resident=0;
-  uint64_t creates=0,reuses=0,uploaded=0;
+  uint64_t creates=0,reuses=0,uploaded=0,transfers=0;
   Impl(Renderer& r,size_t limit):device(r.Device()),budget(limit){}
 };
 FrameUploadPool::FrameUploadPool(Renderer& r,size_t budget):impl_(std::make_shared<Impl>(r,budget)){}
@@ -45,12 +46,22 @@ std::shared_ptr<FrameUploadPool::Batch> FrameUploadPool::Acquire() {
   catch(...) {std::lock_guard lock(impl_->mutex);impl_->slots[chosen].busy=false;throw;}
 }
 BufferView FrameUploadPool::Batch::TryUpload(std::span<const uint8_t> bytes) {
-  if(bytes.empty()||bytes.size()>64*1024)return {};
+  if(exhausted_||bytes.empty()||bytes.size()>64*1024)return {};
   const size_t size=(bytes.size()+255)&~size_t(255);
   if(offset_+size>Impl::page_bytes){++page_;offset_=0;}
   auto& pages=pool_->slots[slot_].pages;
+  // Pages cannot move out of a busy slot. The GPU completion handler
+  // releases its lease under this mutex. Never wait on the GPU for a page.
   if(page_==pages.size()) {
-    if(pool_->resident>pool_->budget||Impl::page_bytes>pool_->budget-pool_->resident)return {};
+    std::lock_guard lock(pool_->mutex);
+    if(TransferIdleUploadPage(pool_->slots,slot_)&&pool_->diagnostics)++pool_->transfers;
+  }
+  if(page_==pages.size()) {
+    if(pool_->resident>pool_->budget||Impl::page_bytes>pool_->budget-pool_->resident) {
+      // Avoid a mutex miss for every subsequent packet in a saturated batch.
+      // Resumption is automatic on the next lease. Use immutable uploads now.
+      exhausted_=true;return {};
+    }
     auto buffer=[pool_->device newBufferWithLength:Impl::page_bytes options:MTLResourceStorageModeShared];
     if(!buffer||!buffer.contents)return {};
     pages.push_back({buffer,static_cast<uint8_t*>(buffer.contents)});
@@ -67,6 +78,7 @@ void FrameUploadPool::AddStats(ResourceCacheStats& stats) const {
   stats.frame_upload_buffer_creates=impl_->creates;stats.frame_upload_buffer_reuses=impl_->reuses;
   stats.frame_upload_resident_bytes=impl_->resident;
   stats.frame_uploaded_bytes=impl_->uploaded;
+  stats.idle_page_transfers=impl_->transfers;
 }
 namespace {
 // Recycle VM backing only after Metal destroys its buffer, including escaped
@@ -206,14 +218,23 @@ bool Validate(const Shape& s,std::span<const uint8_t> bytes,std::span<const Text
   if (s.levels>std::bit_width(largest)) return reject("Too many immutable Metal texture mip levels");
   const NSUInteger slices=cube ? s.layers*6 : array ? s.layers : 1;
   if (uploads.size()!=slices*s.levels) return reject("Immutable Metal texture requires every mip and slice");
-  std::vector<bool> seen(uploads.size());
+  // A full 2D or cube mip chain normally fits in the stack bitmap.
+  std::array<uint64_t,2> inline_seen{};
+  std::vector<uint64_t> overflow_seen;
+  std::span<uint64_t> seen(inline_seen);
+  const size_t words=(uploads.size()+63)/64;
+  if(words>seen.size()){overflow_seen.resize(words);seen=overflow_seen;}
   for (const auto& u:uploads) {
     if (u.level>=s.levels || u.slice>=slices ||
         u.width!=std::max(NSUInteger(1),s.width>>u.level) ||
         u.height!=std::max(NSUInteger(1),s.height>>u.level) ||
-        u.depth!=(volume ? std::max(NSUInteger(1),s.depth>>u.level) : 1) ||
-        seen[u.slice*s.levels+u.level]) return reject("Invalid or repeated immutable Metal texture subresource");
-    seen[u.slice*s.levels+u.level]=true;
+        u.depth!=(volume ? std::max(NSUInteger(1),s.depth>>u.level) : 1))
+      return reject("Invalid immutable Metal texture subresource");
+    const size_t index=u.slice*s.levels+u.level;
+    const uint64_t bit=uint64_t(1)<<(index%64);
+    auto& word=seen[index/64];
+    if(word&bit)return reject("Repeated immutable Metal texture subresource");
+    word|=bit;
     const size_t columns=(u.width+block.width-1)/block.width, rows=(u.height+block.height-1)/block.height;
     size_t row_bytes=0,image_bytes=0,preceding_images=0,preceding_rows=0;
     if (!Multiply(columns,block.bytes,row_bytes) || u.bytes_per_row<row_bytes ||

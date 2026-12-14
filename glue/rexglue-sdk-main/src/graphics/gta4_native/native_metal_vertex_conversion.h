@@ -7,6 +7,9 @@
 #include <cstring>
 #include <optional>
 #include <type_traits>
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace rex::graphics::gta4_native {
 // Describes the writes made after whole-buffer endian conversion, rather than
@@ -25,13 +28,67 @@ struct NativeMetalVertexConversionPlan {
     return whole_records?offset%stride:offset;
   }
 };
+struct NativeMetalVertexConversionCounts {
+  uint64_t components_16=0,dec3n=0,color_uint=0;
+};
+
+// Each byte is (source[select] & keep) | set, local to a 16-byte lane.
+// Compile once per immutable recipe, including declaration-order overlaps.
+// A zero period leaves the exact tiled/scalar implementation in charge.
+struct NativeMetalVertexShuffle {
+  std::array<uint8_t,64> select{},keep{},set{};
+  uint32_t period=0;
+  bool masked=false;
+  NativeMetalVertexConversionCounts counts;
+};
+
+inline NativeMetalVertexShuffle BuildNativeMetalVertexShuffle(
+    const NativeMetalVertexConversionPlan& plan) {
+  if(!plan.count||!plan.whole_records||!plan.stride||plan.stride%4||plan.stride>64)return {};
+  uint32_t period=plan.stride;
+  while(period%16)period+=plan.stride;
+  if(period>64)return {};
+  NativeMetalVertexShuffle result;
+  result.period=period;
+  result.keep.fill(255);
+  for(uint32_t i=0;i<period;++i)result.select[i]=(i%16)^3;
+  for(uint32_t base=0;base<period;base+=plan.stride) {
+    for(uint32_t n=0;n<plan.count;++n) {
+      const auto& w=plan.writes[n];
+      const size_t width=w.kind==1?size_t(w.components_16)*2:4;
+      if(!width||width>plan.stride||w.offset>plan.stride-width)return {};
+      const uint32_t i=base+w.offset;
+      if(w.kind==1) {
+        for(uint32_t j=0;j<width;++j) {
+          const uint32_t d=i+j,s=i+(j^1);
+          if(s/16!=d/16)return {};
+          result.select[d]=s%16;result.keep[d]=255;result.set[d]=0;
+        }
+        ++result.counts.components_16;
+      } else if(w.kind==2) {
+        // DEC3N high bits on the little-endian Apple CPU.
+        result.keep[i+3]&=0x3f;
+        result.set[i+3]=(result.set[i+3]&0x3f)|0x40;
+        result.masked=true;++result.counts.dec3n;
+      } else if(w.kind==3) {
+        if(i/16!=(i+2)/16)return {};
+        std::swap(result.select[i],result.select[i+2]);
+        std::swap(result.keep[i],result.keep[i+2]);
+        std::swap(result.set[i],result.set[i+2]);
+        ++result.counts.color_uint;
+      } else return {};
+    }
+  }
+  return result;
+}
+
 struct NativeMetalVertexConversion {
   NativeMetalVertexConversionPlan plan;
   uint64_t identity=0; // Monotonic allocation identity, never a content hash.
-};
-
-struct NativeMetalVertexConversionCounts {
-  uint64_t components_16=0,dec3n=0,color_uint=0;
+  NativeMetalVertexShuffle shuffle;
+  NativeMetalVertexConversion()=default;
+  NativeMetalVertexConversion(const NativeMetalVertexConversionPlan& p,uint64_t id)
+      :plan(p),identity(id),shuffle(BuildNativeMetalVertexShuffle(p)) {}
 };
 
 // Execute the already admitted semantic recipe. Unknown layouts continue to
@@ -39,10 +96,15 @@ struct NativeMetalVertexConversionCounts {
 // including overlapping fields, incomplete records and unaligned streams.
 inline NativeMetalVertexConversionCounts ConvertNativeMetalVertexPayload(
     uint8_t* destination,const uint8_t* source,size_t size,
-    const NativeMetalVertexConversionPlan& plan,uint32_t offset) {
+    const NativeMetalVertexConversionPlan& plan,uint32_t offset,
+    [[maybe_unused]] const NativeMetalVertexShuffle* shuffle=nullptr) {
   NativeMetalVertexConversionCounts counts;
   const auto endian=[&](size_t begin,size_t end) {
     size_t i=begin;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+    for(;end-i>=16;i+=16)
+      vst1q_u8(destination+i,vrev32q_u8(vld1q_u8(source+i)));
+#endif
     for(;end-i>=4;i+=4) {
       uint32_t value;std::memcpy(&value,source+i,4);
       value=__builtin_bswap32(value);std::memcpy(destination+i,&value,4);
@@ -77,6 +139,46 @@ inline NativeMetalVertexConversionCounts ConvertNativeMetalVertexPayload(
   // Cross-record fields use the original whole-buffer, element-major order.
   if(plan.whole_records&&!(plan.stride%4)&&!(offset%4)) {
     endian(0,offset);
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+    if(shuffle&&shuffle->period&&size-offset>=256) {
+      const size_t period=shuffle->period,blocks=(size-offset)/period;
+      const size_t tail=offset+blocks*period;
+      // The selectors are loop invariants. Specialize the lane count so the
+      // common layouts keep them in registers for the entire upload.
+      const auto convert=[&]<size_t lanes,bool masked>() {
+        uint8x16_t select[lanes],keep[lanes],set[lanes];
+        for(size_t j=0;j<lanes;++j) {
+          select[j]=vld1q_u8(shuffle->select.data()+16*j);
+          if constexpr(masked) {
+            keep[j]=vld1q_u8(shuffle->keep.data()+16*j);
+            set[j]=vld1q_u8(shuffle->set.data()+16*j);
+          }
+        }
+        for(size_t pos=offset;pos<tail;pos+=16*lanes) {
+          for(size_t j=0;j<lanes;++j) {
+            auto v=vqtbl1q_u8(vld1q_u8(source+pos+16*j),select[j]);
+            if constexpr(masked)v=vorrq_u8(vandq_u8(v,keep[j]),set[j]);
+            vst1q_u8(destination+pos+16*j,v);
+          }
+        }
+      };
+      const auto dispatch=[&]<size_t lanes>() {
+        if(shuffle->masked)convert.template operator()<lanes,true>();
+        else convert.template operator()<lanes,false>();
+      };
+      switch(period) {
+        case 16:dispatch.template operator()<1>();break;
+        case 32:dispatch.template operator()<2>();break;
+        case 48:dispatch.template operator()<3>();break;
+        case 64:dispatch.template operator()<4>();break;
+      }
+      counts.components_16=blocks*shuffle->counts.components_16;
+      counts.dec3n=blocks*shuffle->counts.dec3n;
+      counts.color_uint=blocks*shuffle->counts.color_uint;
+      if(tail<size) {endian(tail,size);writes(tail,size);}
+      return counts;
+    }
+#endif
     const size_t tile=std::max(size_t(1),size_t(4096)/plan.stride)*plan.stride;
     for(size_t begin=offset;begin<size;) {
       const size_t end=begin+std::min(tile,size-begin);

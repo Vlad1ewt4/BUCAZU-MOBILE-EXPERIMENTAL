@@ -183,7 +183,35 @@ int main() {
     }
     const auto current=PayloadFor(input);auto hit=memo.Find(Key(input),input.command.environmental_data);
     if(hit)assert(hit->value==current->value);
-    if(previous_bytes->value!=current->value)assert(!hit);
+    // A different preceding bank may now legitimately hit an older exact key.
+    if(previous_bytes->value!=current->value&&hit)assert(hit!=previous_bytes);
+  }
+  // Alternating materials must retain all eight exact keys, not only the last.
+  {
+    Memo alternating;Input bank_input;
+    auto context=std::make_shared<EnvironmentalDataV1>();
+    bank_input.command.environmental_data=context;
+    std::array<NativeMetalSharedConstantKey,Memo::kCapacity> keys{};
+    std::array<std::shared_ptr<const Payload>,Memo::kCapacity> payloads{};
+    for(size_t i=0;i<keys.size();++i) {
+      bank_input.fixed.alpha_reference=float(i)/16;
+      keys[i]=Key(bank_input);payloads[i]=PayloadFor(bank_input);
+      alternating.Remember(keys[i],context,payloads[i]);
+    }
+    for(size_t i=0;i<100000;++i) {
+      const size_t index=i%keys.size();
+      assert(alternating.Find(keys[index],context)==payloads[index]);
+    }
+    auto replacement=std::make_shared<Payload>();replacement->value={42};
+    alternating.Remember(keys[3],context,replacement);
+    assert(alternating.Find(keys[3],context)==replacement);
+    bank_input.fixed.alpha_reference=1;
+    alternating.Remember(Key(bank_input),context,PayloadFor(bank_input));
+    assert(!alternating.Find(keys[0],context));
+    assert(alternating.Find(keys[3],context)==replacement);
+    assert(!alternating.Find(keys[3],std::make_shared<EnvironmentalDataV1>()));
+    alternating.Clear();
+    for(const auto& key:keys)assert(!alternating.Find(key,context));
   }
   auto environment=std::make_shared<EnvironmentalDataV1>();
   auto a=std::make_shared<int>(1),b=std::make_shared<int>(2);

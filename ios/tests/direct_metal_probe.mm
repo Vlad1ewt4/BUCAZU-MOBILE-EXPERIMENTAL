@@ -841,7 +841,27 @@ struct Probe {
     };
     auto first=std::make_shared<r::FramePlan>();first->sequence=1;first->surfaces={destination};first->output=dst;
     first->commands={clear(dst,{0,0,0,0})};
-    auto initialized=adapter.Submit(first,error);Require(bool(initialized));Require(initialized.Wait(error));
+    // No FIFO wait for invalid commands. A refused slot must not allocate a
+    // target or publish any contents. Retry the same plan through the gate.
+    r::IndexRangeCache ranges;
+    r::SurfaceContents published{src};
+    bool permit=false;unsigned calls=0;
+    FrameAdapter::AdmissionGate gate{
+      [&](id<CAMetalDrawable> __strong& drawable,std::string& reason) {
+        ++calls;Require(!drawable);
+        if(!permit)reason="Probe refused admission";
+        return permit;
+      },&ranges};
+    auto invalid=std::make_shared<r::FramePlan>();
+    invalid->sequence=1;invalid->surfaces={destination};invalid->commands={clear(src,{1,0,0,1})};
+    Require(!adapter.SubmitDeferred(invalid,{},gate,error,&published,false));
+    Require(!calls&&published==r::SurfaceContents{src});error.clear();
+    Require(!adapter.SubmitDeferred(first,{},gate,error,&published,false));
+    Require(calls==1&&published==r::SurfaceContents{src}&&!adapter.Stats().allocated_bytes);
+    error.clear();permit=true;
+    auto initialized=adapter.SubmitDeferred(first,{},gate,error,&published,false);
+    Require(bool(initialized));Require(initialized.Wait(error));
+    Require(calls==2&&published==r::SurfaceContents{dst});
     auto pixels=renderer.ReadRGBA8(adapter.Output(*first,error),error);
     Require(pixels.size()==W*H*4&&std::all_of(pixels.begin(),pixels.end(),[](uint8_t v){return v==0;}));
     auto captured=std::make_shared<r::FramePlan>();captured->sequence=2;captured->surfaces={source,destination};captured->output=dst;

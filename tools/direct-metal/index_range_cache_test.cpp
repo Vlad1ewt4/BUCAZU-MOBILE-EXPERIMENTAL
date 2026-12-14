@@ -19,6 +19,33 @@ static auto Source(size_t ranges,uint32_t width=2) {
 static void Contracts() {
   std::string error;IndexRange result;
   for(uint32_t width:{2u,4u}) {
+    // Independent scalar oracle, including odd tails and marker-only views.
+    const uint32_t marker=width==2?UINT16_MAX:UINT32_MAX;
+    for(uint32_t n=1;n<=67;++n)for(unsigned mode=0;mode<4;++mode) {
+      auto payload=std::make_shared<Bytes>();payload->generation=1;
+      payload->value.resize((n+1)*width);
+      IndexRange expected;
+      for(uint32_t i=0;i<n;++i) {
+        const uint32_t value=mode==0?marker:mode==1?0:
+          mode==2&&i%3==0?marker:(marker-1-i*197u);
+        auto* out=payload->value.data()+(i+1)*width;
+        if(width==2){const uint16_t v=uint16_t(value);std::memcpy(out,&v,2);}
+        else std::memcpy(out,&value,4);
+        expected.minimum=std::min(expected.minimum,value);
+        expected.maximum=std::max(expected.maximum,value);
+        if(value==marker)expected.has_restart=true;
+        else {
+          expected.has_non_restart=true;
+          expected.minimum_without_restart=std::min(expected.minimum_without_restart,value);
+          expected.maximum_without_restart=std::max(expected.maximum_without_restart,value);
+        }
+      }
+      assert(AnalyzeIndices({payload,width,n*width},n,width,result,error));
+      assert(result.minimum==expected.minimum&&result.maximum==expected.maximum&&
+             result.has_restart==expected.has_restart&&result.has_non_restart==expected.has_non_restart&&
+             result.minimum_without_restart==expected.minimum_without_restart&&
+             result.maximum_without_restart==expected.maximum_without_restart);
+    }
     auto source=Source(10000,width);IndexRangeCache cache;
     const Buffer hot{source,0,512*width};
     assert(cache.Analyze(hot,512,width,result,error));const auto expected=result;

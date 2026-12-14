@@ -121,8 +121,12 @@ class NativeMaskedConstantPlan {
     if (!current || !extent_ || extent_ > current->byte_size || current->byte_size > 4096)
       return false;
     const size_t bank_size = current->byte_size;
+    // P63: skip journal nodes proved irrelevant by P58's validated
+    // immutable dirty masks. Only relevant nodes consume the eight-entry
+    // replay budget. Bound traversal independently, including foreign chains.
+    size_t visited=0;
     for (const auto* cursor = current; cursor; cursor = cursor->parent.get()) {
-      if (cursor->byte_size != bank_size) return false;
+      if(++visited>65||cursor->byte_size!=bank_size)return false;
       if (cursor == previous && previous_host.size() >= extent_) {
         base_ = previous_host;
         base_is_host_ = true;
@@ -132,6 +136,12 @@ class NativeMaskedConstantPlan {
         if (cursor->materialized->size() != bank_size) return false;
         base_ = *cursor->materialized;
         return true;
+      }
+      if(!cursor->delta.complete_snapshot&&cursor->parent&&cursor->changed_registers_valid) {
+        bool intersects=false;
+        for(size_t word=0;word<mask_.size();++word)
+          intersects|=(cursor->changed_registers[word]&mask_[word])!=0;
+        if(!intersects)continue;
       }
       if (!ValidateConstantPayloadDelta(cursor->delta, bank_size)) return false;
       for (const auto& range : cursor->delta.ranges)

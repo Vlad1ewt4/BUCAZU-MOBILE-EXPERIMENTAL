@@ -104,6 +104,10 @@ ShaderMetadata ParseRow(std::string_view line) {
     if (bases[kind] == std::numeric_limits<uint32_t>::max()) bases[kind] = index - rank;
     Require(index == bases[kind] + rank && (kind != 4 || bases[kind] == 0),
             "Metal fetch array does not preserve compact slot ordering");
+    if (kind < 4) {
+      result.texture_bases_plus_one[kind] = uint8_t(bases[kind]+1);
+      result.texture_positions[index] = result.texture_count++;
+    }
     slots[kind] |= 1u << slot;
     result.bindings.push_back({FetchKind(kind), slot, index});
   }
@@ -118,6 +122,15 @@ ShaderMetadata ParseRow(std::string_view line) {
   return result;
 }
 }
+int ShaderMetadata::TexturePosition(uint32_t slot,FetchKind kind) const noexcept {
+  const auto type=static_cast<uint32_t>(kind);
+  if(slot>=26 || type>=texture_bases_plus_one.size() || !texture_bases_plus_one[type] ||
+     !(used_texture_mask & (1u<<slot)))return -1;
+  const auto rank=std::popcount(used_texture_mask & ((1u<<slot)-1));
+  const auto index=texture_bases_plus_one[type]-1+rank;
+  return index<texture_count?int(texture_positions[index]):-1;
+}
+
 std::string ShaderKey::Name() const {
   std::ostringstream text;
   text << std::hex << std::setw(16) << std::setfill('0') << hash;

@@ -2,10 +2,13 @@
 #include "theft4_render_plan.h"
 #include "theft4_host_program.h"
 #include <algorithm>
+#include <bit>
+#include <iterator>
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 #include <variant>
 
 namespace theft4::render {
@@ -55,34 +58,99 @@ struct Attachment {
   double clear_depth=1;
   uint32_t clear_stencil=0;
 };
-// Most title draws sample static images only. Keep their produced-view packet
-// empty; allocate the dense interface only when a real GPU input is assigned.
-// Copies retain value semantics so editing a copied plan cannot mutate its
-// source. Const inspection never allocates, including the empty iterators.
+// Most draws have zero or a few GPU-produced inputs. Keep the draw packet
+// pointer-sized. Assign compact storage by slot, not by the highest slot used.
+// Overflow stays separate so references returned by operator[] remain stable.
 class ProducedViews {
  public:
-  using Values=std::array<std::optional<SampledSurfaceView>,kFetchCount>;
+  using Value=std::optional<SampledSurfaceView>;
+  using Values=std::array<Value,kFetchCount>;
+ private:
+  static constexpr size_t kSmall=4;
+  static_assert(kFetchCount>kSmall&&kFetchCount<32);
+  struct Storage {
+    uint32_t assigned=0,active=0;
+    bool exposed=false;
+    std::array<uint8_t,kFetchCount> positions{};
+    std::array<Value,kSmall> first;
+    std::unique_ptr<std::array<Value,kFetchCount-kSmall>> rest;
+    Value& Get(size_t slot) {
+      const size_t pos=positions[slot];
+      return pos<kSmall?first[pos]:(*rest)[pos-kSmall];
+    }
+    Value& Ensure(size_t slot) {
+      const auto bit=uint32_t{1}<<slot;
+      if(!(assigned&bit)) {
+        const auto pos=std::popcount(assigned);
+        if(pos==int(kSmall))rest=std::make_unique<std::array<Value,kFetchCount-kSmall>>();
+        positions[slot]=uint8_t(pos);
+        assigned|=bit;
+      }
+      return Get(slot);
+    }
+  };
+  std::unique_ptr<Storage> data_;
+ public:
   ProducedViews()=default;
-  ProducedViews(const ProducedViews& other):values_(other.values_?std::make_unique<Values>(*other.values_):nullptr){}
+  ProducedViews(const ProducedViews& other) {
+    for(auto bits=other.Mask();bits;bits&=bits-1) {
+      const auto slot=std::countr_zero(bits);
+      Set(slot,other[slot]);
+    }
+  }
   ProducedViews& operator=(const ProducedViews& other) {
-    if(this!=&other)values_=other.values_?std::make_unique<Values>(*other.values_):nullptr;
+    if(this!=&other)*this=ProducedViews(other);
     return *this;
   }
   ProducedViews(ProducedViews&&) noexcept=default;
   ProducedViews& operator=(ProducedViews&&) noexcept=default;
   static constexpr size_t size(){return kFetchCount;}
-  const auto& operator[](size_t slot)const{return Read()[slot];}
-  auto& operator[](size_t slot){if(!values_)values_=std::make_unique<Values>();return (*values_)[slot];}
-  void Set(size_t slot,std::optional<SampledSurfaceView> value) {
-    if(value||values_)(*this)[slot]=std::move(value);
+  const Value& operator[](size_t slot)const {
+    static const Value empty{};
+    return data_&&(data_->assigned&(uint32_t{1}<<slot))?data_->Get(slot):empty;
   }
-  auto begin()const{return Read().begin();}
-  auto end()const{return Read().end();}
-  bool HasViews()const{return values_&&std::any_of(values_->begin(),values_->end(),[](const auto& v){return bool(v);});}
-  size_t AllocatedBytes()const{return values_?sizeof(Values):0;}
- private:
-  const Values& Read()const {static const Values empty{};return values_?*values_:empty;}
-  std::unique_ptr<Values> values_;
+  Value& operator[](size_t slot) {
+    if(!data_)data_=std::make_unique<Storage>();
+    data_->exposed=true;
+    return data_->Ensure(slot);
+  }
+  void Set(size_t slot,Value value) {
+    const auto bit=uint32_t{1}<<slot;
+    if(!value&&(!data_||!(data_->assigned&bit)))return;
+    if(!data_)data_=std::make_unique<Storage>();
+    auto& dest=data_->Ensure(slot);
+    dest=std::move(value);
+    if(dest)data_->active|=bit;
+    else data_->active&=~bit;
+  }
+  uint32_t Mask()const {
+    if(!data_)return 0;
+    if(!data_->exposed)return data_->active;
+    // Editors and probes can retain a mutable optional and reset it later.
+    uint32_t mask=0;
+    for(auto bits=data_->assigned;bits;bits&=bits-1)
+      if(data_->Get(std::countr_zero(bits)))mask|=bits&-bits;
+    return mask;
+  }
+  bool HasViews()const{return Mask()!=0;}
+  size_t AllocatedBytes()const{return data_?sizeof(Storage)+(data_->rest?sizeof(*data_->rest):0):0;}
+  // Dense read-only iteration for tooling. Live submission walks Mask().
+  struct Iterator {
+    using value_type=Value;
+    using reference=const Value&;
+    using pointer=const Value*;
+    using iterator_category=std::forward_iterator_tag;
+    using difference_type=std::ptrdiff_t;
+    const ProducedViews* views=nullptr;
+    size_t slot=0;
+    reference operator*()const{return (*views)[slot];}
+    pointer operator->()const{return &**this;}
+    Iterator& operator++(){++slot;return *this;}
+    Iterator operator++(int){auto copy=*this;++*this;return copy;}
+    bool operator==(const Iterator&)const=default;
+  };
+  Iterator begin()const{return {this,0};}
+  Iterator end()const{return {this,kFetchCount};}
 };
 struct FrameDraw {
   std::shared_ptr<const Capture> capture;
@@ -194,15 +262,28 @@ std::vector<uint8_t> DeadAttachmentStores(const FramePlan&);
 // A clear-only pass can disappear only if every attachment result is discarded
 // or proven overwritten before its next read. Resolves and all draws remain.
 bool DeadClearPass(const Pass&,uint8_t dead_stores);
+// A color-only copy shader may be skipped when its sole output is overwritten.
+bool DeadColorResolvePass(const Pass&,uint8_t dead_stores);
 // Applied after admission. Only host utilities proven to overwrite every
 // color pixel can omit the preceding attachment load/clear.
 std::vector<uint8_t> RedundantAttachmentLoads(const FramePlan&);
-// Worker-owned CPU scratch. Analysis rewrites both result lists, with map
+// Worker-owned CPU scratch. Analysis rewrites the result lists, with map
 // nodes confined to this reusable arena. Large inputs use ordinary allocator
 // overflow for that call; no GPU owner or map node escapes the analysis.
+// Apply these results together: eliding a transfer can make its input dead.
 struct FrameAttachmentAnalysis {
   static constexpr size_t kArenaBytes=64*1024;
   std::vector<uint8_t> dead_stores,redundant_loads;
+  std::vector<uint8_t> dead_color_copies;
+  struct Actions {
+    bool skip_draw_pass=false,skip_depth_copy=false;
+    uint8_t resolve_only_colors=0;
+    // Bits 0..3 color, bits 4 and 5 always paired for depth and stencil.
+    uint8_t omit_resolve=0;
+  };
+  std::vector<Actions> actions;
+  // Keep both resolve outputs but omit the paired multisample stores.
+  std::vector<uint8_t> resolve_only_depth_stencil;
   std::unique_ptr<std::byte[]> arena=std::make_unique<std::byte[]>(kArenaBytes);
 };
 void AnalyzeFrameAttachments(const FramePlan&,FrameAttachmentAnalysis&,
@@ -212,6 +293,9 @@ void AnalyzeFrameAttachments(const FramePlan&,FrameAttachmentAnalysis&,
 std::optional<ImageCopy> IdentityResolveCopy(const FramePlan&,const Pass&,
                                              const FrameSurfaceIndex* index=nullptr);
 using SurfaceContents=std::set<SurfaceView>;
+void ReplaceDeclaredSurfaceContents(SurfaceContents& current,const SurfaceContents& accepted,
+                                    std::span<const std::shared_ptr<const Surface>> declared);
+void EraseSurfaceContents(SurfaceContents&,SurfaceKey);
 const Surface* FindSurface(const FramePlan&,SurfaceKey);
 uint32_t SurfaceSlices(const Surface&);
 bool SupportsAspect(Format,Aspect);

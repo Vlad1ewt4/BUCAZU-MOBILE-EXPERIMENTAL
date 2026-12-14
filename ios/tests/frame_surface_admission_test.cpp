@@ -53,5 +53,16 @@ int main() {
   assert(r::ValidateFrame(frame,{},contents,error,nullptr,scratch));
   assert(scratch.surfaces.Find(older->key)==nullptr);
   assert(scratch.surfaces.Find(middle->key)==middle.get());
+  const r::SurfaceView old_view{older->key,0,0,r::Aspect::Color};
+  const r::SurfaceView removed{middle->key,1,0,r::Aspect::Color};
+  const r::SurfaceView added{middle->key,2,0,r::Aspect::Color};
+  const r::SurfaceView retained{middle->key,0,0,r::Aspect::Color};
+  r::SurfaceContents previous{old_view,removed,retained};
+  const auto* anchor=&*previous.find(retained);
+  r::ReplaceDeclaredSurfaceContents(previous,{retained,added},frame.surfaces);
+  assert((previous==r::SurfaceContents{old_view,retained,added}));
+  assert(&*previous.find(retained)==anchor);
+  r::EraseSurfaceContents(previous,middle->key);
+  assert(previous==r::SurfaceContents{old_view});
   std::puts("Frame surface index preserves generation identity, attachment analysis and failure atomicity");
 }

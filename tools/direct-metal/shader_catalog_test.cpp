@@ -66,7 +66,21 @@ int main(int argc, char** argv) {
       {FetchKind::Texture2D,15,1},{FetchKind::Sampler,0,0},{FetchKind::Sampler,15,1}},
       "Sparse game fetch slots 0/15 did not become Metal indices 0/1");
   const std::string row="0000000000000001\tfragment\t32769\t1794\tfixture.bin\t0:13:4,\t0:0:0,0:15:1,4:0:0,4:15:1,\n";
-  ShaderCatalog fixture;Check(fixture.Parse(row,error),error.c_str());
+  ShaderCatalog fixture;
+  // Different declaration order, two kinds for each slot, interleaved samplers.
+  const auto reordered=row.substr(0,row.find("0:0:0,"))+
+      "1:15:3,4:0:0,0:0:0,1:0:2,4:15:1,0:15:1,\n";
+  Check(fixture.Parse(reordered,error),error.c_str());
+  const auto* mixed=fixture.Find({1,false},Stage::Fragment);
+  Check(mixed&&mixed->texture_count==4&&
+        mixed->TexturePosition(15,FetchKind::Texture2DArray)==0&&
+        mixed->TexturePosition(0,FetchKind::Texture2D)==1&&
+        mixed->TexturePosition(0,FetchKind::Texture2DArray)==2&&
+        mixed->TexturePosition(15,FetchKind::Texture2D)==3&&
+        mixed->TexturePosition(5,FetchKind::Texture2D)<0&&
+        mixed->TexturePosition(15,FetchKind::Sampler)<0&&
+        mixed->TexturePosition(0,FetchKind::TextureCube)<0,"Produced slot lookup changed binding order");
+  Check(fixture.Parse(row,error),error.c_str());
   const auto bounded_row=row.substr(0,row.size()-1)+"\t16:32:1056\n";
   Check(fixture.Parse(bounded_row,error),error.c_str());
   Check(fixture.Find({1,false},Stage::Fragment)->constant_bytes==std::array<uint32_t,3>{16,32,1056},"Constant bounds lost");
