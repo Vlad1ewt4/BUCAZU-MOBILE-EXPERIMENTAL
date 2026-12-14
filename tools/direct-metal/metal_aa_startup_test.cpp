@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
+#include "../../glue/rexglue-sdk-main/src/graphics/gta4_native/native_p37_queue_signals.h"
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -47,7 +48,7 @@ struct Backend {
 struct Gta4NativeGraphicsSystem {
   int* memory_=nullptr;
   std::unique_ptr<Backend> frame_backend_=std::make_unique<Backend>();
-  std::mutex render_mutex_;std::condition_variable render_condition_;
+  std::mutex render_mutex_;NativeP37QueueSignals render_condition_;
   bool native_metal_worker_open_complete_=false,native_metal_worker_open_succeeded_=false;
   std::atomic<bool> render_worker_running_{false};
   AntiAliasingMode worker_observed=AntiAliasingMode::kSmaa;
