@@ -1,8 +1,8 @@
+
 #include <rex/graphics/gta4_native/anti_aliasing_policy.h>
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
-#include "../../glue/rexglue-sdk-main/src/graphics/gta4_native/native_p37_queue_signals.h"
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -40,6 +40,20 @@ namespace runtime {
 struct FunctionDispatcher {int storage=0;int* memory(){return &storage;}};
 }
 namespace fixture_system {struct KernelState {};}
+
+struct StartupTestCondition {
+  std::condition_variable condition;
+
+  std::condition_variable& Lifecycle() noexcept {
+    return condition;
+  }
+
+  template<class Predicate>
+  void wait(std::unique_lock<std::mutex>& lock, Predicate predicate) {
+    condition.wait(lock, predicate);
+  }
+};
+
 struct Backend {
   struct Caps {uint32_t max_image_dimension_2d=16384;} caps;
   bool can_open=true;
@@ -48,7 +62,8 @@ struct Backend {
 struct Gta4NativeGraphicsSystem {
   int* memory_=nullptr;
   std::unique_ptr<Backend> frame_backend_=std::make_unique<Backend>();
-  std::mutex render_mutex_;NativeP37QueueSignals render_condition_;
+  std::mutex render_mutex_;
+  StartupTestCondition render_condition_;
   bool native_metal_worker_open_complete_=false,native_metal_worker_open_succeeded_=false;
   std::atomic<bool> render_worker_running_{false};
   AntiAliasingMode worker_observed=AntiAliasingMode::kSmaa;
